@@ -134,6 +134,7 @@ if(WIN32)
         ws2_32      # Winsock for network modules
         xinput      # XInput for gamepad
         ole32       # COM for WASAPI audio
+        mmdevapi    # ActivateAudioInterfaceAsync: automatic output routing
         bcrypt      # BCryptGenRandom for SSL RNG
     )
 else()
