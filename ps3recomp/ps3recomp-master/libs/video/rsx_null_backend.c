@@ -17,6 +17,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "rsx_win32_close.h"
 
 /* ---------------------------------------------------------------------------
  * Internal state
@@ -56,6 +57,7 @@ static LRESULT CALLBACK null_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg) {
     case WM_CLOSE:
+        if (!rsx_win32_confirm_close(hwnd)) return 0;
         s_state.window_closed = 1;
         DestroyWindow(hwnd);
         return 0;
@@ -94,8 +96,8 @@ static LRESULT CALLBACK null_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_KEYDOWN:
         if (wp == VK_ESCAPE) {
-            s_state.window_closed = 1;
-            DestroyWindow(hwnd);
+            if (!(lp & (1LL << 30)))   /* ignore held-key auto-repeat */
+                SendMessageA(hwnd, WM_CLOSE, 0, 0);
         }
         return 0;
     }

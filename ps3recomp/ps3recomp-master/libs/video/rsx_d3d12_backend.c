@@ -30,6 +30,7 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#include "rsx_win32_close.h"
 
 /* D3D12 headers */
 #include <d3d12.h>
@@ -1298,6 +1299,8 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         cellPad_host_keys_clear();
         break;
     case WM_CLOSE:
+        cellPad_host_keys_clear();
+        if (!rsx_win32_confirm_close(hwnd)) return 0;
         s_d3d.window_closed = 1;
         DestroyWindow(hwnd);
         return 0;
@@ -1337,11 +1340,12 @@ static LRESULT CALLBACK d3d12_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == VK_F10) return 0;   /* (#251: it toggled FXAA, now removed) */
         break;
     case WM_KEYDOWN:
-        cellPad_host_key((unsigned)wp, 1, (unsigned)GetMessageTime());   /* #327 */
         if (wp == VK_ESCAPE) {
-            s_d3d.window_closed = 1;
-            DestroyWindow(hwnd);
+            if (!(lp & (1LL << 30)))   /* ignore held-key auto-repeat */
+                SendMessageA(hwnd, WM_CLOSE, 0, 0);
+            return 0;
         }
+        cellPad_host_key((unsigned)wp, 1, (unsigned)GetMessageTime());   /* #327 */
         if (wp == VK_F11 && !(lp & (1 << 30)) && s_sc_on) sc_toggle_fullscreen(hwnd);   /* #163 */
         if (wp == VK_F9 && !(lp & (1 << 30)))   /* ignore auto-repeat */
             InterlockedExchange(&s_cap_hot_req, cap_hot_n());
