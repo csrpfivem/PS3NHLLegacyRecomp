@@ -4,6 +4,7 @@
 
 #include "sys_fs.h"
 #include "../../libs/filesystem/edat.h"
+#include "../../libs/system/syscache_path.h"
 #include "../memory/vm.h"
 #include <string.h>
 #include <stdio.h>
@@ -130,6 +131,8 @@ void sys_fs_translate_path(const char* ps3_path, char* host_path, int host_path_
         const char* env = getenv("PS3_VFS_ROOT");
         if (env && *env) { strncpy(g_sys_fs_root, env, sizeof(g_sys_fs_root) - 1); g_sys_fs_root[sizeof(g_sys_fs_root)-1] = 0; }
     }
+
+    if (ps3_syscache_translate_path(ps3_path, host_path, (size_t)host_path_size)) return;
 
     /* /dev_hdd0 overlays the installed game-update dir (patchN.farc live there
      * for a disc title patched to e.g. v1.30) -- mirror ppu_fs.cpp host_path.

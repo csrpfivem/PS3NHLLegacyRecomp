@@ -6,6 +6,7 @@
  */
 
 #include "cellSysutil.h"
+#include "syscache_path.h"
 #include "ps3emu/guest_call.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +14,10 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <errno.h>
+#ifdef _WIN32
+#include <direct.h>
+#endif
 
 /* Guest-memory stores — out-params from the recompiled title are guest VM
  * addresses, not host pointers. */
@@ -146,7 +151,49 @@ static void drain_guest_completions(void)
 static s32 s_bgm_enabled = 1;
 static s32 s_bgm_status = CELL_SYSUTIL_BGMPLAYBACK_STATUS_STOP;
 static char s_cache_path[CELL_SYSCACHE_PATH_MAX];
+static char s_cache_host_path[2048];
+static char s_cache_legacy_path[136];
 static int s_cache_mounted = 0;
+
+/* [NHL local patch] A system cache is mounted AT /dev_hdd1, rather than a
+ * subdirectory exposed to the guest. Keep the existing per-title host layout. */
+int ps3_syscache_translate_path(const char* guest, char* host, size_t capacity)
+{
+    if (!s_cache_mounted || !guest || strncmp(guest, "/dev_hdd1", 9) ||
+        (guest[9] && guest[9] != '/' && guest[9] != '\\')) return 0;
+    const char* tail = guest + 9;
+    /* Accept the old mount result as well (e.g. paths retained in cache data),
+     * without mapping cache/<id> under itself a second time. */
+    size_t old_len = strlen(s_cache_legacy_path);
+    if (!strncmp(guest, s_cache_legacy_path, old_len) &&
+        (!guest[old_len] || guest[old_len] == '/' || guest[old_len] == '\\'))
+        tail = guest + old_len;
+    while (*tail == '/' || *tail == '\\') ++tail;
+    snprintf(host, capacity, "%s%s%s", s_cache_host_path, *tail ? "/" : "", tail);
+    for (char* p = host; *p; ++p) if (*p == '\\') *p = '/';
+    return 1;
+}
+
+static int syscache_make_directories(const char* path)
+{
+    char copy[2048];
+    snprintf(copy, sizeof copy, "%s", path);
+    for (char* p = copy; ; ++p) {
+        if (*p && *p != '/' && *p != '\\') continue;
+        char save = *p;
+        *p = 0;
+        if (*copy && !(p == copy + 2 && copy[1] == ':')) {
+#ifdef _WIN32
+            int rc = _mkdir(copy);
+#else
+            int rc = mkdir(copy, 0777);
+#endif
+            if (rc && errno != EEXIST) return -1;
+        }
+        *p = save;
+        if (!save) return 0;
+    }
+}
 
 static void (*s_disc_change_cb)(void*) = NULL;
 static void* s_disc_change_arg = NULL;
@@ -435,7 +482,20 @@ s32 cellSysCacheMount(char* param)
     cache_id[32] = '\0';
     printf("[cellSysutil] SysCacheMount(id='%s')\n", cache_id);
 
-    snprintf(s_cache_path, CELL_SYSCACHE_PATH_MAX, "/dev_hdd1/cache/%s", cache_id);
+    const char* root = getenv("PS3_HDD1_ROOT");
+    if (!root || !*root) root = getenv("PS3_VFS_ROOT");
+    if (!root || !*root) root = "gamedata/dev_hdd1";
+    snprintf(s_cache_host_path, sizeof s_cache_host_path, "%s/cache/%s", root, cache_id);
+    snprintf(s_cache_legacy_path, sizeof s_cache_legacy_path, "/dev_hdd1/cache/%s", cache_id);
+    struct stat cache_stat;
+    int existed = stat(s_cache_host_path, &cache_stat) == 0 && (cache_stat.st_mode & S_IFDIR);
+    if (syscache_make_directories(s_cache_host_path) != 0) {
+        s_cache_mounted = 0;
+        return (s32)0x8002BC01u;  /* CELL_SYSCACHE_ERROR_ACCESS_ERROR */
+    }
+    /* The guest sees the mount point, not the physical cache directory. NHL's
+     * replay reader also uses /dev_hdd1 directly; both names must agree. */
+    snprintf(s_cache_path, CELL_SYSCACHE_PATH_MAX, "/dev_hdd1");
     size_t n = strlen(s_cache_path);
     if (n > 135) n = 135;
     memcpy(vm_base + ea + 0x20, s_cache_path, n);
@@ -448,18 +508,10 @@ s32 cellSysCacheMount(char* param)
      * every boot as a wiped cache -- rewrite 881545.ver and restart its
      * first-boot install (a 308 MB copy) each time. SYSCACHE_ALWAYS_CLEAR=1
      * restores the old answer. */
-    if (!getenv("SYSCACHE_ALWAYS_CLEAR")) {
-        const char* root = getenv("PS3_HDD1_ROOT");   /* #221: own hdd1 dir if set */
-        if (!root || !*root) root = getenv("PS3_VFS_ROOT");
-        if (root && *root) {
-            char host[1024];
-            snprintf(host, sizeof host, "%s/cache/%s", root, cache_id);
-            struct stat st;
-            if (stat(host, &st) == 0 && (st.st_mode & S_IFDIR)) {
-                printf("[cellSysutil] SysCacheMount -> RELAYED (existing %s)\n", host);
-                return 1;   /* CELL_SYSCACHE_RET_OK_RELAYED */
-            }
-        }
+    printf("[cellSysutil] SysCacheMount /dev_hdd1 -> %s\n", s_cache_host_path);
+    if (!getenv("SYSCACHE_ALWAYS_CLEAR") && existed) {
+        printf("[cellSysutil] SysCacheMount -> RELAYED (existing %s)\n", s_cache_host_path);
+        return 1;   /* CELL_SYSCACHE_RET_OK_RELAYED */
     }
     return CELL_OK;   /* CELL_SYSCACHE_RET_OK_CLEARED */
 }

@@ -6,6 +6,7 @@
  */
 
 #include "cellFs.h"
+#include "../system/syscache_path.h"
 #include "../../runtime/platform/win32_backtrace.h"   /* RtlCaptureStackBackTrace / GetModuleHandleA on POSIX */
 #include "ps3emu/endian.h"
 #include <stdio.h>
@@ -135,6 +136,7 @@ static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
 
     if (!ps3_path || !host_buf || buf_size == 0)
         return -1;
+    if (ps3_syscache_translate_path(ps3_path, host_buf, buf_size)) return 0;
 
     /* Find longest matching prefix */
     int best = -1;

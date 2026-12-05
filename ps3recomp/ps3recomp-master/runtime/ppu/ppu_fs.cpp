@@ -18,6 +18,7 @@
 extern "C" unsigned long long ps3_qpc_us(void);            /* cellGcmSys.c */
 extern "C" volatile unsigned long long g_sctime_arm_us;    /* ppu_loader.cpp: PS3_SCTIME_ARM */
 #include "../../libs/filesystem/edat.h"
+#include "../../libs/system/syscache_path.h"
 #include "ps3emu/nid.h"      /* ps3_compute_nid */
 #include "ps3emu/guest_call.h" /* ps3_invoke_guest: AIO completion is a guest OPD */
 #include "sdata_decrypt.h"   /* SDATA/EDAT (NPD) decryption for cellFsSdataOpen */
@@ -95,9 +96,11 @@ extern "C" const char* ppu_vfs_root = ".";
 #define CELL_FS_O_RDONLY     0
 #define CELL_FS_O_WRONLY     1
 #define CELL_FS_O_RDWR       2
-#define CELL_FS_O_CREAT      0x0200
-#define CELL_FS_O_TRUNC      0x0400
-#define CELL_FS_O_APPEND     0x0100
+/* [NHL local patch] PS3 flags (octal in cellFs.h), not host CRT values.
+ * NHL opens highlights.sav with 0x42 = O_RDWR | O_CREAT. */
+#define CELL_FS_O_CREAT      000100
+#define CELL_FS_O_TRUNC      001000
+#define CELL_FS_O_APPEND     002000
 #define CELL_FS_SEEK_SET     0
 #define CELL_FS_SEEK_CUR     1
 #define CELL_FS_SEEK_END     2
@@ -132,6 +135,7 @@ int (*ps3_fs_guest_override)(const char* guest, char* out, size_t cap) = nullptr
 static void host_path(char* out, size_t cap, const char* guest)
 {
     if (ps3_fs_guest_override && ps3_fs_guest_override(guest, out, cap)) return;
+    if (ps3_syscache_translate_path(guest, out, cap)) return;
     const char* rel = guest;
     /* /dev_hdd0 overlays the installed game-update dir (a disc title patched to
      * e.g. v1.30 runs the update's EBOOT and reads its patchN.farc from
@@ -863,9 +867,40 @@ static void cellFsFsync(ppu_context* ctx)
     if (fd >= 0 && fd < FS_MAX && g_files[fd]) fflush(g_files[fd]);
     ctx->gpr[3] = CELL_OK;
 }
-/* File-area preallocation (LBP cache warm-up spams this): host filesystems
- * grow files on write, so accepting is correct -- no preallocation needed. */
-static void cellFsAllocateFileAreaWithoutZeroFill(ppu_context* ctx) { ctx->gpr[3] = CELL_OK; }
+/* [NHL local patch] This path-based call changes the logical file size, even
+ * when host storage allocation is deferred. NHL reserves 0x0C800000 bytes for
+ * highlights.sav before opening its replay stream. A success-only stub left
+ * that file empty. RPCS3's 0xe0000017 fcntl also delegates to truncate(path,size).
+ * Open an existing file without truncating first so its retained prefix survives. */
+static void cellFsAllocateFileAreaWithoutZeroFill(ppu_context* ctx)
+{
+    uint32_t path_ptr = (uint32_t)ctx->gpr[3];
+    uint64_t size = ctx->gpr[4];
+    if (!path_ptr || size > INT64_MAX) {
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)(path_ptr ? 0x80010002u : 0x8001000Du);
+        return;
+    }
+    char gpath[1024], hpath[1100];
+    guest_strcpy(gpath, path_ptr, sizeof gpath);
+    host_path(hpath, sizeof hpath, gpath);
+    FILE* f = fopen(hpath, "r+b");
+    int err = f ? 0 : errno;
+    if (f) {
+#ifdef _WIN32
+        err = (int)_chsize_s(_fileno(f), (int64_t)size);
+#else
+        if (ftruncate(fileno(f), (off_t)size) != 0) err = errno;
+#endif
+        if (fclose(f) != 0 && !err) err = errno;
+    }
+    uint32_t rc = !err ? 0u : err == ENOENT ? 0x80010006u
+                         : err == EACCES ? 0x80010029u
+                         : err == ENOSPC ? 0x80010023u
+                         : err == EINVAL ? 0x80010002u : 0x8001002Bu;
+    fprintf(stderr, "[fs] allocate_area '%s' size=0x%llX -> 0x%08X (errno=%d)\n",
+            gpath, (unsigned long long)size, rc, err);
+    ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)rc;
+}
 
 /* Free space for (path, u32* block_size, u64* free_block_count). Unregistered,
  * the call took the unresolved-NID path: CELL_OK with both out-params left as
