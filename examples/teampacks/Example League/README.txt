@@ -19,12 +19,10 @@ How it differs from the KHL example
 Files
   USRDIR/teampacks/example.ini           the league and teams (comments explain every key)
   USRDIR/teampacks/example_players.csv   the players
-  USRDIR/fe/ion/artassets/...            placeholder logos made by tools/nhl_teampack_logos.py
-                                         (a disc in the team colour with the abbreviation)
 
 Making it your own
   Change names, colours and players in the two text files. For real logos, put <abbr>.png images
-  in a folder and run the logo tool with --logos <folder>. For real uniforms, add rendering files
+  in a "logos" folder next to example.ini. For real uniforms, add rendering files
   for a team's art id (USRDIR/rendering/...): each file you add replaces that plain placeholder.
   The full guide is docs/TEAMPACKS.md.
 

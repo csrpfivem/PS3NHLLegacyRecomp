@@ -1,4 +1,4 @@
-﻿"""Re-applies the port's hand hooks to freshly lifted code in nhl/port/recompiled.
+"""Re-applies the port's hand hooks to freshly lifted code in nhl/port/recompiled.
 
 A relift (ppu_lifter.py) regenerates every ppu_recomp_*.cpp and drops anything added by hand.
 This script puts the hooks the port depends on back, anchored on function/label names (which
@@ -26,6 +26,13 @@ Hooks:
               (LOCAL_PATCHES #296).
   SKIPINTRO   func_00FB4804 (FlowBoot::Start): NHL_SKIP_INTRO switch, beq at 0x00FB4834 always
               taken (LOCAL_PATCHES #297; the data byte is written in boot_main.cpp).
+  SCOREBUG    func_002AF2E0 entry, func_001716C0 after the two score texts -> nhl_scorebug.cpp: scorebug mods
+              (USRDIR/scorebug.ini) get their own hide area, and shots + scorers in the score text.
+  TWOLINE     func_00197698 entry -> nhl_two_line.cpp: Two-Line Pass (EA's setting 13) in the Rules lists; its text
+              comes from a line in the func_000D9EEC wrapper (nhl_hooks_data.py).
+  OLDFIGHTS   func_010CC134 / func_010CC088 / func_01117B90 / func_0111E280 / func_0111E3B4 entry and
+              func_0017DF20 after r4 = 146 -> nhl_oldfights.cpp: NHL 10-13 style first-person fights
+              ([game] old_fights). Each is a no-op while no old fight runs.
 
   LEAGUES     the more-leagues / more-teams / team-pack / pack-Season hooks (LOCAL_PATCHES #332-#335) and the
               jersey-name / team-text wrappers (#338, #339): 55 functions, data in nhl_hooks_data.py (written by
@@ -111,7 +118,7 @@ HOOKS = [
         "before_func": 'extern "C" int nhl_no_crowd(int);   /* [NHL-NOCROWD] */',
         "edits": [
             ("void func_0145AD30(ppu_context* ctx) {",
-             "        if (nhl_no_crowd(2)) return;   /* [NHL-NOCROWD] hand-added: UpdateCrowdJob body, crowd rigs stop animating, LOCAL_PATCHES #294 */"),
+             "        if (nhl_no_crowd(2) && !vm_read32(0x02439A54u)) return;   /* [NHL-NOCROWD] #406c: not during a cross-fade. hand-added: UpdateCrowdJob body, crowd rigs stop animating, LOCAL_PATCHES #294 */"),
         ],
     },
     {
@@ -132,6 +139,100 @@ HOOKS = [
         "edits": [
             ("ctx->gpr[3] = vm_read8(ctx->gpr[3] + 0x63);",
              "        if (nhl_skip_intro()) goto loc_00FB4858;   /* [NHL-SKIPINTRO] hand-added: FlowBoot::Start's beq at 0x00FB4834 always taken (step 2, no autosave notice), Puck Peak's intro skip, LOCAL_PATCHES #297 */"),
+        ],
+    },
+    {
+        "name": "SCOREBUG-AREA",
+        "marker": "[NHL-SCOREBUG]",
+        "func": "void func_002AF2E0(ppu_context* ctx) {",
+        "before_func": 'extern "C" int nhl_scorebug_area(ppu_context* ctx);   /* [NHL-SCOREBUG] */',
+        "edits": [
+            ("void func_002AF2E0(ppu_context* ctx) {",
+             "        if (nhl_scorebug_area(ctx)) return;   /* [NHL-SCOREBUG] hand-added: a scorebug mod's own hide area */"),
+        ],
+    },
+    {
+        "name": "SCOREBUG-TEXT",
+        "marker": "[NHL-SCOREBUG]",
+        "func": "void func_001716C0(ppu_context* ctx) {",
+        "before_func": 'extern "C" void nhl_scorebug_text(uint32_t, uint32_t);   /* [NHL-SCOREBUG] */',
+        "edits": [
+            ("ctx->lr = 0x00171B68; func_016D15B0(ctx); DRAIN_TRAMPOLINE(ctx);",
+             "        nhl_scorebug_text((uint32_t)ctx->gpr[27], 0);   /* [NHL-SCOREBUG] hand-added: shots and scorers after the home score */"),
+            ("ctx->lr = 0x00171B88; func_016D15B0(ctx); DRAIN_TRAMPOLINE(ctx);",
+             "        nhl_scorebug_text((uint32_t)ctx->gpr[26], 1);   /* [NHL-SCOREBUG] hand-added: ... the away score */"),
+        ],
+    },
+    {
+        "name": "TWOLINE-MENU",
+        "marker": "[NHL-TWOLINE]",
+        "func": "void func_00197698(ppu_context* ctx) {",
+        "before_func": 'extern "C" void nhl_two_line_menu(uint32_t mode, uint32_t category);   /* [NHL-TWOLINE] */',
+        "edits": [
+            ("void func_00197698(ppu_context* ctx) {",
+             "        nhl_two_line_menu((uint32_t)ctx->gpr[4], (uint32_t)ctx->gpr[5]);   /* [NHL-TWOLINE] hand-added: Two-Line Pass in the Rules lists */"),
+        ],
+    },
+    {
+        "name": "OLDFIGHTS-SIGGET",
+        "marker": "[NHL-OLDFIGHTS]",
+        "func": "void func_010CC134(ppu_context* ctx) {",
+        "before_func": 'extern "C" volatile int nhl_of_code; extern "C" uint64_t nhl_oldfights_sig(uint32_t lr, uint64_t r4);   /* [NHL-OLDFIGHTS] */',
+        "edits": [
+            ("void func_010CC134(ppu_context* ctx) {",
+             "        if (nhl_of_code) ctx->gpr[4] = nhl_oldfights_sig((uint32_t)ctx->lr, ctx->gpr[4]);   /* [NHL-OLDFIGHTS] hand-added: old fight signals */"),
+        ],
+    },
+    {
+        "name": "OLDFIGHTS-SIGSET",
+        "marker": "[NHL-OLDFIGHTS]",
+        "func": "void func_010CC088(ppu_context* ctx) {",
+        "before_func": 'extern "C" volatile int nhl_of_code, nhl_of_hold; extern "C" uint64_t nhl_oldfights_sig(uint32_t lr, uint64_t r4); '
+                       'extern "C" int nhl_oldfights_drop(uint32_t lr, uint64_t* r3); extern "C" void nhl_oldfights_dropped(void);   /* [NHL-OLDFIGHTS] */',
+        "edits": [
+            ("void func_010CC088(ppu_context* ctx) {",
+             "        if (nhl_of_hold && nhl_oldfights_drop((uint32_t)ctx->lr, &ctx->gpr[3])) { func_01117B90(ctx); DRAIN_TRAMPOLINE(ctx); nhl_oldfights_dropped(); return; }   /* [NHL-OLDFIGHTS] a held glove drop */\n"
+             "        if (nhl_of_code) ctx->gpr[4] = nhl_oldfights_sig((uint32_t)ctx->lr, ctx->gpr[4]);   /* [NHL-OLDFIGHTS] hand-added: old fight signals */"),
+        ],
+    },
+    {
+        "name": "OLDFIGHTS-DROP",
+        "marker": "[NHL-OLDFIGHTS]",
+        "func": "void func_01117B90(ppu_context* ctx) {",
+        "before_func": 'extern "C" int nhl_oldfights_hold(void);   /* [NHL-OLDFIGHTS] */',
+        "edits": [
+            ("void func_01117B90(ppu_context* ctx) {",
+             "        if (nhl_oldfights_hold()) return;   /* [NHL-OLDFIGHTS] hand-added: gloves / stick wait for the glove-drop scene */"),
+        ],
+    },
+    {
+        "name": "OLDFIGHTS-BARVALUE",
+        "marker": "[NHL-OLDFIGHTS]",
+        "func": "void func_0111E280(ppu_context* ctx) {",
+        "before_func": 'extern "C" volatile int nhl_of_bars; extern "C" double nhl_oldfights_bar_value(uint32_t, uint32_t);   /* [NHL-OLDFIGHTS] */',
+        "edits": [
+            ("void func_0111E280(ppu_context* ctx) {",
+             "        if (nhl_of_bars) { ctx->fpr[1] = nhl_oldfights_bar_value((uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4]); return; }   /* [NHL-OLDFIGHTS] hand-added: health */"),
+        ],
+    },
+    {
+        "name": "OLDFIGHTS-BARNAME",
+        "marker": "[NHL-OLDFIGHTS]",
+        "func": "void func_0111E3B4(ppu_context* ctx) {",
+        "before_func": 'extern "C" volatile int nhl_of_bars; extern "C" int64_t nhl_oldfights_bar_name(uint32_t, uint32_t);   /* [NHL-OLDFIGHTS] */',
+        "edits": [
+            ("void func_0111E3B4(ppu_context* ctx) {",
+             "        if (nhl_of_bars) { ctx->gpr[3] = (uint64_t)nhl_oldfights_bar_name((uint32_t)ctx->gpr[3], (uint32_t)ctx->gpr[4]); return; }   /* [NHL-OLDFIGHTS] hand-added: fighter names */"),
+        ],
+    },
+    {
+        "name": "OLDFIGHTS-BARS",
+        "marker": "[NHL-OLDFIGHTS]",
+        "func": "void func_0017DF20(ppu_context* ctx) {",
+        "before_func": 'extern "C" volatile int nhl_of_bars;   /* [NHL-OLDFIGHTS] */',
+        "edits": [
+            ("ctx->gpr[4] = (int64_t)(int32_t)(0x92);",
+             "        if (nhl_of_bars) ctx->gpr[4] = 151;   /* [NHL-OLDFIGHTS] hand-added: health bars instead of the button hints */"),
         ],
     },
 ]
@@ -194,7 +295,7 @@ def _snap(st): return "nhl_edge_snap((const void*)ctx, ctx->ls, %d); " % st
 def _native(st): return " if (nhl_edge_native((void*)ctx, ctx->ls, %d)) SPU_RET(ctx);" % st
 EDGE_HOOKS = {0x968: "nhl_edge_mark(1);", 0x22F0: _snap(2) + "nhl_edge_mark(2);",
               0xA048: _snap(3) + "nhl_edge_mark(3);" + EDGE_SKIP + _native(3),
-              0xA0F8: _snap(4) + "nhl_edge_mark(4);" + EDGE_SKIP + _native(4), 0x7010: _snap(5) + "nhl_edge_mark(5);" + EDGE_SKIP,
+              0xA0F8: _snap(4) + "nhl_edge_mark(4);" + EDGE_SKIP + _native(4), 0x7010: _snap(5) + "nhl_edge_mark(5);" + EDGE_SKIP + _native(5),
               0x5C08: _snap(6) + "nhl_edge_mark(6); if (nhl_edge_skip()) { ctx->gpr[3]._u32[0] = 0; SPU_RET(ctx); }" + _native(6),
               0x2DB0: _snap(7) + "nhl_edge_mark(7);", 0x2A00: _snap(8) + "nhl_edge_mark(8);",
               0x4C70: _snap(9) + "nhl_edge_mark(9);" + _native(9), 0x2BC0: _snap(10) + "nhl_edge_mark(10);",
@@ -482,6 +583,8 @@ def main():
     ok = apply_spu_hooks("EAL3", EAL3_FILE, EAL3_FUNC, EAL3_MARKER, EAL3_HOOKS, EAL3_DECLS, check_only) and ok
     ok = apply_spu_hooks("EAL3H", EAL3_FILE, EAL3_FUNC, EAL3H_MARKER, EAL3H_HOOKS, EAL3H_DECLS, check_only) and ok
     ok = apply_spu_hooks("CMDSCAN", CMDSCAN_FILE, CMDSCAN_FUNC, CMDSCAN_MARKER, CMDSCAN_HOOKS, CMDSCAN_DECLS, check_only) and ok
+    ok = apply_spu_hooks("CMDQ", CMDSCAN_FILE, CMDSCAN_FUNC, "/* [NHL-CMDQ] */", {0x4F38: "<pre>nhl_cmdq_poll(ctx->gpr[3]._u32[0] & 0xFFu);"},   # idle loop, #403
+                         "void nhl_cmdq_poll(unsigned answer);   /* [NHL-CMDQ] */\n", check_only) and ok
     ok = apply_dmaloop_hooks(check_only) and ok
     sys.exit(0 if ok else 1)
 

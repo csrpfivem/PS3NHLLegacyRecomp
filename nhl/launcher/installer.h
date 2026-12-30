@@ -46,6 +46,7 @@ struct ModInfo {
     int files = 0;
     bool enabled = true;
     bool roster = false;   // has roster\SYS-DATA (#257)
+    bool teampack = false;   // has a team pack (USRDIR\teampacks\...ini, #379)
 };
 // Mods in <install>\mods with their on/off state from nhl_settings.ini [mods], in
 // load order: [launcher] mod_order = names joined by '|' (no file name can hold one),
@@ -61,6 +62,10 @@ bool is_official_update_file(const std::string& rel, uint64_t size);
 // its place and on/off state; new mods are on, at the top of the load order (a pack's
 // variants above its main mod, so they win). Blocking;
 // frac gets 0..1, cancel stops it. "" or an error; summary says what was installed.
+// #379: hands an installed mod's team pack to the Team Pack Editor: writes
+// <install>\tools\team_pack_editor_open.js, which the page reads when it opens. A big mod
+// (over 48 MB) gives only its teampacks folder. mod "" = nothing to open. "" or an error.
+std::string write_editor_pack(const std::wstring& install_dir, const std::string& mod);
 std::string import_mod(const std::wstring& install_dir, const std::wstring& src, std::atomic<double>* frac,
                        const std::atomic<bool>* cancel, std::string* summary);
 // Rebuilds data\hdd0\game\BLUS31540 from data\update + the enabled mods (higher in the
@@ -73,6 +78,9 @@ std::string compose_hdd0(const std::wstring& install_dir, std::string* summary);
 std::string active_roster(const std::wstring& install_dir);
 void set_active_roster(const std::wstring& install_dir, const std::string& mod);
 std::string apply_roster(const std::wstring& install_dir, std::string* summary);
+// #421: true when 32 teams cannot work with the roster saves now in place (call after
+// apply_roster): there are some, and none has Seattle and Vegas. Unreadable ones do not count.
+bool roster_lacks_32_teams(const std::wstring& install_dir);
 
 struct InstallProgress {
     std::atomic<int> step{ 0 }, steps{ 1 };

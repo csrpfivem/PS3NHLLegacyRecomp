@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>   /* getenv -- an implicit decl returns int, truncating the pointer */
 #include <string.h>
+#include <stddef.h>
 #include "../../runtime/memory/vm.h"    /* VM_HLE_INJECT_BASE */
 
 /* ---------------------------------------------------------------------------
@@ -412,8 +413,216 @@ static void rsx_arr_flush(void)
                                s_arr_pend_first, s_arr_pend_count);
 }
 
+/* [#403] A whole SET_TRANSFORM_CONSTANT block at once (n big-endian words at p). The word path
+ * tests ~60 registers before it gets to the constants, and most FIFO words are constants. */
+int rsx_process_method(rsx_state* state, u32 method, u32 data);
+void rsx_constants_block(rsx_state* state, u32 method, const u8* p, u32 n)
+{
+    extern int g_rsx_fprint_on;
+    static int slow = -1;
+    if (slow < 0) slow = getenv("RSX_TRACE") || getenv("TCONST_DBG") || getenv("TCONST_HIST") || getenv("SEQ_DBG");
+    if (slow || g_rsx_fprint_on) {
+        for (u32 i = 0; i < n; i++) {
+            u32 v; memcpy(&v, p + i * 4u, 4);
+            rsx_process_method(state, method + i * 4u, __builtin_bswap32(v));
+        }
+        return;
+    }
+    if (s_idx_pend) rsx_idx_flush();
+    if (s_arr_pend) rsx_arr_flush();
+    if (state->transform_constant_load >= RSX_MAX_VERTEX_CONSTANTS) return;
+    const u32 at = state->transform_constant_load * 4u + (method - NV4097_SET_TRANSFORM_CONSTANT) / 4u;
+    if (!n || at >= RSX_MAX_VERTEX_CONSTANTS * 4u) return;
+    if (n > RSX_MAX_VERTEX_CONSTANTS * 4u - at) n = RSX_MAX_VERTEX_CONSTANTS * 4u - at;
+    u8* d = (u8*)&state->vertex_constants[0][0] + at * 4u;
+    for (u32 i = 0; i < n; i++) {
+        u32 v; memcpy(&v, p + i * 4u, 4);
+        v = __builtin_bswap32(v);
+        memcpy(d + i * 4u, &v, 4);
+    }
+    const u32 lo = at >> 2, hi = (at + n - 1u) >> 2;
+    if (!state->vertex_constants_dirty) {
+        state->vertex_constants_lo = lo; state->vertex_constants_hi = hi; state->vertex_constants_dirty = 1;
+    } else {
+        if (lo < state->vertex_constants_lo) state->vertex_constants_lo = lo;
+        if (hi > state->vertex_constants_hi) state->vertex_constants_hi = hi;
+    }
+}
+
+/* [NHL local patch #404] NV4097_INLINE_ARRAY (0x1818): the vertices travel in the command stream
+ * itself. The register was unknown here, so every word walked the whole compare chain and the draw
+ * was lost: NHL sends its puck trail this way (28 triangles), and ~10,000 mostly unused vertices a
+ * picture (every corner at the origin). The words are gathered in spare guest memory right above
+ * the RSX window, where the back end can fetch them like any array; at END the batch is drawn with
+ * the packed layout its enabled attributes describe, or skipped when no triangle has an area.
+ * NHL_INLINE=0 = drop them. */
+#define INL_BYTES 0x100000u
+#define INL_EA    0xDF000000u
+static u8* s_inl; static u32 s_inl_n; static int s_inl_on = -1;
+static void inl_init(void)
+{
+    extern u8* vm_base;
+    const char* e = getenv("NHL_INLINE");
+    s_inl_on = 0;
+    if (e && *e == '0') return;
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION mi;
+    u8* const at = vm_base + INL_EA;
+    if (!VirtualQuery(at, &mi, sizeof mi) || mi.State != MEM_RESERVE || mi.RegionSize < INL_BYTES ||
+        !VirtualAlloc(at, INL_BYTES, MEM_COMMIT, PAGE_READWRITE)) {
+        fprintf(stderr, "[RSX] no room for inline vertices (state 0x%lX)\n", (unsigned long)mi.State);
+        return;
+    }
+    s_inl = at; s_inl_on = 1;
+#endif
+}
+void rsx_inline_words(rsx_state* state, const u8* be, u32 n)
+{
+    if (s_inl_on < 0) inl_init();
+    if (!s_inl_on || !state->in_begin_end || (s_inl_n + n) * 4u > INL_BYTES) return;
+    memcpy(s_inl + s_inl_n * 4u, be, n * 4u);
+    s_inl_n += n;
+}
+static void rsx_inline_draw(rsx_state* state)
+{
+    extern u32 cellGcmResolveLocated(int local, u32 offset);
+    rsx_vertex_attrib keep[RSX_MAX_VERTEX_ATTRIBS];
+    const u32 words = s_inl_n, bo = state->vertex_base_offset, bi = state->vertex_base_index;
+    const u32 at = INL_EA - cellGcmResolveLocated(1, 0);
+    u32 stride = 0;
+    s_inl_n = 0;
+    memcpy(keep, state->vertex_attribs, sizeof keep);
+    for (u32 i = 0; i < RSX_MAX_VERTEX_ATTRIBS; i++) {
+        rsx_vertex_attrib* a = &state->vertex_attribs[i];
+        if (!a->enabled || !a->size) continue;
+        const u32 n = a->size > 4u ? 4u : a->size;
+        a->offset = at + stride; a->frequency = 0;
+        stride += a->type == 6u ? 4u : a->type == 4u || a->type == 7u ? (n + 3u) & ~3u
+                : a->type == 1u || a->type == 3u || a->type == 5u ? (n * 2u + 3u) & ~3u : n * 4u;
+    }
+    const u32 count = stride ? words * 4u / stride : 0;
+    int live = count != 0;
+    if (live && state->primitive_type == 5u && keep[0].enabled && keep[0].type == 2u && keep[0].size >= 3u) {
+        live = 0;
+        for (u32 v = 0; v + 3u <= count && !live; v += 3u) {
+            const u8 *a = s_inl + v * stride, *b = a + stride, *c = b + stride;
+            live = memcmp(a, b, 12) && memcmp(b, c, 12) && memcmp(a, c, 12);
+        }
+    }
+    if (live && s_backend && s_backend->draw_arrays) {
+        for (u32 i = 0; i < RSX_MAX_VERTEX_ATTRIBS; i++) state->vertex_attribs[i].stride = stride;
+        state->vertex_base_offset = state->vertex_base_index = 0;
+        if (s_backend->set_vertex_attribs) s_backend->set_vertex_attribs(s_backend->userdata, state);
+        s_backend->draw_arrays(s_backend->userdata, state->primitive_type, 0, count);
+        state->vertex_base_offset = bo; state->vertex_base_index = bi;
+        memcpy(state->vertex_attribs, keep, sizeof keep);
+        if (s_backend->set_vertex_attribs) s_backend->set_vertex_attribs(s_backend->userdata, state);
+        { static int l = 0, m = -1; if (m < 0) m = getenv("NHL_INLINE_LOG") ? 100000 : 6; if (l < m) { l++; fprintf(stderr, "[RSX] inline draw: prim %u, %u vertices of %u bytes, fp 0x%X\n",
+              state->primitive_type, count, stride, state->fragment_program_addr); } }
+    } else memcpy(state->vertex_attribs, keep, sizeof keep);
+}
+
+/* [NHL local patch #404] Most register writes only store a value (and mark a group dirty), but each
+ * walked up to a hundred compares in a function whose rare diagnostics need a 1.4 KB frame and ten
+ * saved vector registers: 9% of the drawing thread. A table answers those first; everything else
+ * falls through to rsx_process_method_slow with nothing changed. NHL_REG_TABLE=0 = always slow. */
+static int rsx_process_method_slow(rsx_state* state, u32 method, u32 data);
+enum { RQ_SLOW, RQ_RAW, RQ_BOOL, RQ_SPLIT, RQ_TEX, RQ_TEX3, RQ_VTX, RQ_VPCODE, RQ_IDX, RQ_NOP };
+typedef struct { u8 kind; u8 dirty; u16 off; } RsxQuick;
+static RsxQuick s_rq[2048]; static u32 s_rq_dirty[8]; static int s_rq_on = -1;
+static void rq_set(u32 m, int kind, size_t off, int dirty)
+{ RsxQuick* q = &s_rq[m >> 2]; q->kind = (u8)kind; q->off = (u16)(off / 4u); q->dirty = (u8)dirty; }
+static void rq_init(void)
+{
+    #define O(f) offsetof(rsx_state, f)
+    const char* e = getenv("NHL_REG_TABLE");
+    s_rq_on = 1;
+    if ((e && *e == '0') || getenv("RSX_TRACE") || getenv("VDATA_DBG") || getenv("LOAD_DBG") || getenv("RTT_DUMP") ||
+        getenv("RSX_IDX_COALESCE")) return;                       /* table stays empty: everything slow */
+    s_rq_dirty[1] = (u32)O(viewport_dirty); s_rq_dirty[2] = (u32)O(alpha_dirty); s_rq_dirty[3] = (u32)O(blend_dirty);
+    s_rq_dirty[4] = (u32)O(depth_dirty); s_rq_dirty[5] = (u32)O(stencil_dirty); s_rq_dirty[6] = (u32)O(shader_dirty);
+    s_rq_dirty[7] = (u32)O(color_mask_dirty);
+    rq_set(0x1FC0, RQ_RAW, O(frequency_divider_op), 0);
+    rq_set(0x1D88, RQ_RAW, O(shader_window), 0);
+    for (u32 i = 0; i < 4; i++) { rq_set(0x0A20 + i * 4, RQ_RAW, O(viewport_offset) + i * 4, 0);
+                                  rq_set(0x0A30 + i * 4, RQ_RAW, O(viewport_scale) + i * 4, 0); }
+    rq_set(NV4097_SET_COLOR_MASK, RQ_RAW, O(color_mask), 7);
+    rq_set(NV4097_SET_ALPHA_TEST_ENABLE, RQ_BOOL, O(alpha_test_enable), 2);
+    rq_set(NV4097_SET_ALPHA_FUNC, RQ_RAW, O(alpha_func), 2);
+    rq_set(NV4097_SET_ALPHA_REF, RQ_RAW, O(alpha_ref), 2);
+    rq_set(NV4097_SET_COLOR_CLEAR_VALUE, RQ_RAW, O(color_clear_value), 0);
+    rq_set(NV4097_SET_ZSTENCIL_CLEAR_VALUE, RQ_RAW, O(zstencil_clear_value), 0);
+    rq_set(NV4097_SET_BLEND_ENABLE, RQ_BOOL, O(blend_enable), 3);
+    rq_set(NV4097_SET_BLEND_FUNC_SFACTOR, RQ_RAW, O(blend_sfactor), 3);
+    rq_set(NV4097_SET_BLEND_FUNC_DFACTOR, RQ_RAW, O(blend_dfactor), 3);
+    rq_set(NV4097_SET_BLEND_EQUATION, RQ_RAW, O(blend_equation), 3);
+    rq_set(NV4097_SET_DEPTH_TEST_ENABLE, RQ_BOOL, O(depth_test_enable), 4);
+    rq_set(NV4097_SET_DEPTH_FUNC, RQ_RAW, O(depth_func), 4);
+    rq_set(NV4097_SET_DEPTH_MASK, RQ_BOOL, O(depth_mask), 4);
+    rq_set(NV4097_SET_STENCIL_TEST_ENABLE, RQ_BOOL, O(stencil_test_enable), 5);
+    rq_set(NV4097_SET_STENCIL_FUNC, RQ_RAW, O(stencil_func), 5);
+    rq_set(NV4097_SET_STENCIL_FUNC_REF, RQ_RAW, O(stencil_ref), 5);
+    rq_set(NV4097_SET_STENCIL_FUNC_MASK, RQ_RAW, O(stencil_mask), 5);
+    rq_set(NV4097_SET_STENCIL_OP_FAIL, RQ_RAW, O(stencil_op_fail), 5);
+    rq_set(NV4097_SET_STENCIL_OP_ZFAIL, RQ_RAW, O(stencil_op_zfail), 5);
+    rq_set(NV4097_SET_STENCIL_OP_ZPASS, RQ_RAW, O(stencil_op_zpass), 5);
+    rq_set(NV4097_SET_CULL_FACE_ENABLE, RQ_BOOL, O(cull_face_enable), 0);
+    rq_set(NV4097_SET_CULL_FACE, RQ_RAW, O(cull_face), 0);
+    rq_set(NV4097_SET_VERTEX_ATTRIB_OUTPUT_MASK, RQ_RAW, O(vertex_attrib_output_mask), 0);
+    rq_set(NV4097_SET_VERTEX_ATTRIB_INPUT_MASK, RQ_RAW, O(vertex_attrib_input_mask), 0);
+    rq_set(NV4097_SET_TRANSFORM_BRANCH_BITS, RQ_RAW, O(transform_branch_bits), 0);
+    rq_set(NV4097_SET_TRANSFORM_CONSTANT_LOAD, RQ_RAW, O(transform_constant_load), 0);
+    rq_set(NV4097_INVALIDATE_L2, RQ_NOP, 0, 0);
+    rq_set(NV4097_SET_SHADER_CONTROL, RQ_RAW, O(shader_control), 6);
+    rq_set(NV4097_SET_INDEX_ARRAY_ADDRESS, RQ_RAW, O(index_array_offset), 0);
+    rq_set(NV4097_SET_INDEX_ARRAY_DMA, RQ_RAW, O(index_array_dma), 0);
+    rq_set(NV4097_DRAW_INDEX_ARRAY, RQ_IDX, 0, 0);
+    for (u32 i = 0; i < RSX_MAX_VERTEX_ATTRIBS * 4u; i++) rq_set(0x1C00 + i * 4, RQ_RAW, O(vertex_data4f) + i * 4, 0);
+    for (u32 i = 0; i < 32; i++) rq_set(NV4097_SET_TRANSFORM_PROGRAM + i * 4, RQ_VPCODE, 0, 0);
+    for (u32 i = 0; i < RSX_MAX_TEXTURES * 8u; i++) rq_set(0x1A00 + i * 4, RQ_TEX, 0, 0);
+    for (u32 i = 0; i < RSX_MAX_TEXTURES; i++) rq_set(NV4097_SET_TEXTURE_CONTROL3 + i * 4, RQ_TEX3, 0, 0);
+    for (u32 i = 0; i < RSX_MAX_VERTEX_ATTRIBS; i++) { rq_set(0x1740 + i * 4, RQ_VTX, 0, 0); rq_set(0x1680 + i * 4, RQ_VTX, 0, 0); }
+    rq_set(0x1738, RQ_VTX, 0, 0); rq_set(0x173C, RQ_VTX, 0, 0); rq_set(0x1D7C, RQ_VTX, 0, 0); rq_set(0x1FEC, RQ_VTX, 0, 0);
+    #undef O
+}
 int rsx_process_method(rsx_state* state, u32 method, u32 data)
 {
+    if (s_rq_on < 0) rq_init();
+    if (method < 0x2000u) {
+        const RsxQuick* const q = &s_rq[method >> 2];
+        if (q->kind == RQ_IDX) {      /* the next piece of the same indexed batch */
+            if (s_idx_pend && s_idx_pend_state == state && s_idx_pend_prim == state->primitive_type &&
+                s_idx_pend_first + s_idx_pend_count == (data & 0xFFFFFFu)) { s_idx_pend_count += (data >> 24) + 1u; return 0; }
+        } else if (q->kind != RQ_SLOW) {
+            u32* const at = (u32*)state + q->off;
+            if (s_idx_pend) rsx_idx_flush();
+            if (s_arr_pend) rsx_arr_flush();
+            switch (q->kind) {
+            case RQ_RAW:  *at = data; break;
+            case RQ_BOOL: *at = data ? 1u : 0u; break;
+            case RQ_NOP:  return 0;
+            case RQ_TEX:  return process_texture_method(state, method, data);
+            case RQ_TEX3: return process_texture_control3(state, method, data);
+            case RQ_VTX:  return process_vertex_attrib_method(state, method, data);
+            case RQ_VPCODE: {
+                const u32 w = state->vp_ucode_write;
+                if (w + 4 <= sizeof(state->vp_ucode)) {
+                    memcpy(state->vp_ucode + w, &data, 4);
+                    state->vp_ucode_write = w + 4;
+                    if (w + 4 > state->vp_ucode_bytes) state->vp_ucode_bytes = w + 4;
+                    state->vp_dirty = 1; state->vp_gen++;
+                }
+                return 0; }
+            }
+            if (q->dirty) *(int*)((u8*)state + s_rq_dirty[q->dirty]) = 1;
+            return 0;
+        }
+    }
+    return rsx_process_method_slow(state, method, data);
+}
+static int __attribute__((noinline)) rsx_process_method_slow(rsx_state* state, u32 method, u32 data)
+{
+    if (method == 0x1818u) { const u32 be = __builtin_bswap32(data); rsx_inline_words(state, (const u8*)&be, 1); return 0; }   /* #404 */
     if (s_idx_pend && method != NV4097_DRAW_INDEX_ARRAY) rsx_idx_flush();
     if (s_arr_pend && method != NV4097_DRAW_ARRAYS) rsx_arr_flush();
     /* RSX_TRACE=<N>: trace the first N methods (bare "1" keeps the old 250).
@@ -870,7 +1079,9 @@ int rsx_process_method(rsx_state* state, u32 method, u32 data)
 
     /* Draw */
     if (method == NV4097_SET_BEGIN_END) {
+        if (data == 0 && s_inl_n) rsx_inline_draw(state);   /* #404 */
         if (data != 0) {
+            s_inl_n = 0;
             state->primitive_type = data;
             state->in_begin_end = 1;
             state->begin_epoch++;

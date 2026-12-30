@@ -681,6 +681,10 @@ std::vector<ModInfo> list_mods(const std::wstring& install_dir)
             if (f->is_regular_file(ec)) m.files++;
         m.enabled = ini.get("mods", m.name, "1") != "0";
         m.roster = fs::is_regular_file(it->path() / "roster" / "SYS-DATA", ec);
+        for (auto f = fs::recursive_directory_iterator(it->path() / "USRDIR" / "teampacks", ec);
+             !m.teampack && f != fs::recursive_directory_iterator(); f.increment(ec))
+            m.teampack = _wcsicmp(f->path().extension().c_str(), L".ini") == 0;
+        ec.clear();
         out.push_back(std::move(m));
     }
     // Load order: [launcher] mod_order first, then the rest alphabetically.
@@ -899,6 +903,9 @@ bool roster_patches_on(const fs::path& inst)
     ini.load((inst / "nhl_settings.ini").wstring());
     if (ini.get("game", "team32", "0") == "1" || ini.get("game", "more_leagues", "0") == "1") return true;
     std::error_code ec;
+    // #427: the Team Pack Editor was opened (mod_import.cpp): the game writes its lists of teams and players
+    // when it loads a roster save, and a stock install has none
+    if (fs::is_regular_file(inst / "tools" / "team_pack_editor_used.txt", ec)) return true;
     for (auto it = fs::directory_iterator(inst / "mods", ec); it != fs::directory_iterator(); it.increment(ec))
         if (it->is_directory(ec) && ini.get("mods", narrow(it->path().filename().wstring()), "1") == "1" &&
             fs::is_directory(it->path() / "USRDIR" / "teampacks", ec))
@@ -1000,6 +1007,21 @@ std::string apply_roster(const std::wstring& install_dir, std::string* summary)
     if (summary && summary->empty()) *summary = want.empty() ? "using your own roster" : "using the roster of '" + want + "'";
     if (want.empty()) return ensure_stock_roster(inst, save, title, summary);
     return "";
+}
+
+bool roster_lacks_32_teams(const std::wstring& install_dir)
+{
+    const fs::path save = user_dir(install_dir) / "gamedata" / "dev_hdd0" / "home" / "00000001" / "savedata";
+    const std::wstring prefix = widen(save_title_id(install_dir) + "02");
+    std::error_code ec;
+    bool lacks = false;
+    for (auto it = fs::directory_iterator(save, ec); it != fs::directory_iterator(); it.increment(ec)) {
+        if (!it->is_directory(ec) || it->path().filename().wstring().rfind(prefix, 0) != 0) continue;
+        const int r = roster_has_32_teams(it->path() / "SYS-DATA");
+        if (r == 1) return false;
+        lacks |= r == 0;
+    }
+    return lacks;
 }
 
 void run_install(const InstallConfig& cfg, InstallProgress& p)

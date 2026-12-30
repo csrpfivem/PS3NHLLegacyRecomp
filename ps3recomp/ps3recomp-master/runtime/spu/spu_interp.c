@@ -511,7 +511,16 @@ uint32_t spu_interp_run(spu_context* ctx, uint32_t start_lsa) {
  * (written by the MFC GET path in spu_dma.h). 0 = never DMA'd (ELF-loaded). */
 uint32_t g_spu_ls_src[8][1024];
 
+static uint32_t spu_interp_run_until_(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa);
+/* [NHL local patch #395] the code left out by earlier loads comes back first, and loads made here copy everything */
 uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
+    extern int spu_code_restore(spu_context*, const uint8_t*); extern SPU_THREAD_LOCAL int t_spu_interp_on;
+    spu_code_restore(ctx, NULL);
+    const int was = t_spu_interp_on; t_spu_interp_on = 1;
+    const uint32_t r = spu_interp_run_until_(ctx, start_lsa, stop_lsa);
+    t_spu_interp_on = was; return r;
+}
+static uint32_t spu_interp_run_until_(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
     g_spu_lockcheck_break = 1;   /* [NHL] SPU_LOCKCHECK: interpreted steps are not traced */
     ctx->pc = start_lsa & 0x3FFFC;
     ctx->status = SPU_STATUS_RUNNING;

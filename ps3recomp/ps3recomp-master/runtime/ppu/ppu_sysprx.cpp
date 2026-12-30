@@ -178,6 +178,7 @@ static struct LwmSlot* lwm_find(uint32_t addr){
         if(cur==0) return nullptr; }
     return nullptr;
 }
+#include "../nhl_spin.h"   /* #412 */
 static HANDLE lwm_sem(uint32_t addr)
 {
     if (!addr) return nullptr;
@@ -187,7 +188,7 @@ static HANDLE lwm_sem(uint32_t addr)
         long cur = g_lwm[idx].addr;
         if ((uint32_t)cur == addr) return g_lwm[idx].sem;
         if (cur == 0) {
-            while (_InterlockedExchange(&g_lwm_tab_lock, 1)) YieldProcessor();
+            { unsigned sn = 0; while (_InterlockedExchange(&g_lwm_tab_lock, 1)) nhl_spin_wait(&sn); }
             HANDLE r = nullptr;
             if (g_lwm[idx].addr == 0) {
                 g_lwm[idx].sem = CreateSemaphoreA(NULL, 1, 1, NULL); /* free */
@@ -827,9 +828,9 @@ static void sys_spinlock_lock(ppu_context* ctx)
      * holder runs to completion in a few instructions; here it is a host thread
      * the OS can deschedule mid-section, so busy-waiting a whole quantum is the
      * wrong trade. Swap in a futex if a title ever shows real contention here. */
+    unsigned sn = 0;
     for (unsigned n = 0; !spin_try(ea); n++) {
-        if (n < 64) YieldProcessor();
-        else        Sleep(0);
+        nhl_spin_wait(&sn);
         /* Report once per stuck lock, well past any legitimate section. */
         if (n == 200000) {
             unsigned long owner = spin_owner_of(ea);

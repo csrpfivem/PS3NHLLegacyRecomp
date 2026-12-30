@@ -378,7 +378,8 @@ static uint8_t* ts_running(uint32_t taskset_ea)
     for (int i = 0; i < TS_TRACK; i++) if (!s_ts_run[i].ea) { s_ts_run[i].ea = taskset_ea; return s_ts_run[i].running; }
     return NULL;
 }
-static void ts_lock(void)   { while (InterlockedExchange(&s_ts_lock, 1)) Sleep(0); }
+#include "../nhl_spin.h"   /* #412 */
+static void ts_lock(void)   { unsigned n = 0; while (InterlockedExchange(&s_ts_lock, 1)) nhl_spin_wait(&n); }
 static void ts_unlock(void) { InterlockedExchange(&s_ts_lock, 0); }
 
 static void spu_taskset_mark(uint32_t taskset_ea, uint32_t t, int on)

@@ -668,6 +668,9 @@ int edat_decrypt_file(const char* in_path, const char* out_path)
     return rc;
 }
 
+/* [NHL local patch #402] host path of the decrypted secure0.big, for the shader preloader */
+char g_nhl_secure_path[1200];
+
 int ps3_sdat_keep_raw(const char* host_path)
 {
     static int legacy = -1;

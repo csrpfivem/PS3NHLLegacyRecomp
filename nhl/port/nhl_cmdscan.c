@@ -277,3 +277,46 @@ void nhl_dma_check(void* ctx, void* g, int (*step)(void*, void*, int))
     if ((s_dma_iters & 0xFFFFF) == 0)
         fprintf(stderr, "[DMALOOP] iterations %lld, checked %lld, mismatches %lld\n", s_dma_iters, s_dma_checked, s_dma_bad);
 }
+
+
+/* [NHL local patch #403] The draw-command builder's idle loop. With nothing to do it goes round
+ * "room in the fetch window? -> no -> any new work in the queue? -> no" at full speed, a DMA GET and a
+ * tag wait each time (lifted 4F34 / 4F48 / 4F60): most of the program's time in a match. Called with
+ * the queue's answer; after CMDWAIT_N empty answers in a row the thread sleeps g_cmdwait_us before
+ * each further one. A pass with work takes longer than the gap below, so the count starts again.
+ * NHL_CMDWAIT_US=<us>, 0 = the old spin; NHL_CMDWAIT_STAT=1 prints counts every 5 s. */
+#include <windows.h>
+#include <intrin.h>
+#include <stdio.h>
+#include <stdlib.h>
+volatile int g_cmdwait_us = -1, g_cmdwait_n = 16;
+void nhl_cmdq_poll(unsigned answer)
+{
+    static __declspec(thread) HANDLE t_timer;
+    static __declspec(thread) unsigned t_n;
+    static __declspec(thread) unsigned long long t_last, t_stat, t_idle, t_polls, t_hits, t_sleeps;
+    static int s_stat = -1;
+    if (g_cmdwait_us < 0) { const char* e = getenv("NHL_CMDWAIT_US"); g_cmdwait_us = e && *e ? atoi(e) : 50; }
+    if (s_stat < 0) s_stat = getenv("NHL_CMDWAIT_STAT") ? 1 : 0;
+    const unsigned long long now = __rdtsc();
+    const int run = now - t_last < 60000;   /* ~15 us: still the same empty loop */
+    if (s_stat) {
+        t_polls++; if (answer) t_hits++;
+        if (run && !answer) t_idle += now - t_last;
+        if (now - t_stat > 20000000000ull) {
+            fprintf(stderr, "[CMDQ] thread %lu: polls %llu, with work %llu, sleeps %llu, spinning %.1f%% of the time\n",
+                    GetCurrentThreadId(), t_polls, t_hits, t_sleeps, 100.0 * (double)t_idle / (double)(now - t_stat));
+            t_stat = now; t_idle = t_polls = t_hits = t_sleeps = 0;
+        }
+    }
+    t_last = now;
+    if (answer || !run) { t_n = 0; return; }
+    const int us = g_cmdwait_us;
+    if (!us || ++t_n < (unsigned)g_cmdwait_n) return;
+    if (!t_timer) t_timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
+    if (!t_timer) { SwitchToThread(); t_last = __rdtsc(); return; }
+    LARGE_INTEGER due; due.QuadPart = -(LONGLONG)us * 10;
+    if (SetWaitableTimer(t_timer, &due, 0, NULL, NULL, FALSE)) WaitForSingleObject(t_timer, INFINITE);
+    t_sleeps++;
+    t_last = __rdtsc();
+}

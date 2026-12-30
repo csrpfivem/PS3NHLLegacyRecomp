@@ -119,6 +119,52 @@ void unzip(const fs::path& zip, const fs::path& dir, Progress& pr)
     if (!err.empty()) throw std::runtime_error(err);
 }
 
+// #379: a zip saved by the Team Pack Editor has <mod>/team pack editor.txt with "mod = <name>".
+// The mod's name when the zip still goes by it ("NHL Teams (1).zip" = the browser's second
+// download), else "" (the player renamed the zip: a mod of its own).
+std::string editor_mod(const fs::path& root, const std::string& pack)
+{
+    std::error_code ec;
+    for (auto it = fs::directory_iterator(root, ec); it != fs::directory_iterator(); it.increment(ec)) {
+        Ini ini;
+        const fs::path f = it->path() / "team pack editor.txt";
+        if (!fs::is_regular_file(f, ec)) continue;
+        ini.load(f.wstring());
+        const std::string mod = ini.get("editor", "mod");
+        if (mod.empty() || mod != clean_name(mod) || _strnicmp(pack.c_str(), mod.c_str(), mod.size()) != 0) return "";
+        std::string rest = pack.substr(mod.size());
+        while (!rest.empty() && rest[0] == ' ') rest.erase(0, 1);
+        const bool copy = rest.size() > 2 && rest.front() == '(' && rest.back() == ')' &&
+                          rest.find_first_not_of("0123456789", 1) == rest.size() - 1;
+        return rest.empty() || copy ? mod : "";
+    }
+    return "";
+}
+
+// #379: puts an edited team pack into the mod it came from: its teampacks folder is
+// swapped, its other files stay (the zip's own go over them).
+void merge_pack(const fs::path& built, const fs::path& dst, const fs::path& old, const std::string& name)
+{
+    std::error_code ec, ec2;
+    const fs::path tp = fs::path("USRDIR") / "teampacks";
+    fs::create_directories(old, ec);
+    fs::create_directories(dst / "USRDIR", ec);
+    const bool had = fs::exists(dst / tp, ec);
+    if (had) {
+        fs::rename(dst / tp, old / "teampacks", ec);
+        if (ec) throw std::runtime_error("cannot replace the team pack in mods\\" + name + " (is a file in it open?)");
+    }
+    fs::rename(built / tp, dst / tp, ec);
+    if (ec) {
+        if (had) fs::rename(old / "teampacks", dst / tp, ec2);   // put the old version back
+        throw std::runtime_error("cannot move the team pack into mods\\" + name);
+    }
+    std::vector<fs::path> rest;
+    for (auto it = fs::recursive_directory_iterator(built, ec); it != fs::recursive_directory_iterator(); it.increment(ec))
+        if (it->is_regular_file(ec)) rest.push_back(it->path());
+    for (const fs::path& f : rest) copy_one(f, dst / fs::relative(f, built, ec));
+}
+
 // Every USRDIR (not looking inside them) and every roster SYS-DATA outside them.
 void scan(const fs::path& root, std::vector<fs::path>& usrdirs, std::vector<fs::path>& rosters)
 {
@@ -220,6 +266,7 @@ std::string run(const fs::path& inst, const fs::path& src, Progress& pr, std::st
     const std::string pack = clean_name(narrow((dir ? src.filename() : src.stem()).wstring()));
     std::vector<NewMod> found;
     fs::path root;
+    std::string edited;   // #379: the mod this zip of the Team Pack Editor belongs to
 
     if (!dir && (ext == L".rar" || ext == L".7z"))
         throw std::runtime_error("extract " + narrow(ext) + " files first (7-Zip or WinRAR), then drop the folder");
@@ -239,6 +286,10 @@ std::string run(const fs::path& inst, const fs::path& src, Progress& pr, std::st
             mod_files(u, &m.bytes);
             if (m.bytes) found.push_back(m);
         }
+        if (found.size() == 1 && !dir) {
+            edited = editor_mod(root, pack);
+            if (!fs::is_directory(found[0].usrdir / "teampacks", ec)) edited.clear();
+        }
         // naming: one mod = the pack's name; several = the biggest (or the one at the
         // pack root) gets it, the others "<pack> - <variant>"
         size_t main = 0;
@@ -248,7 +299,7 @@ std::string run(const fs::path& inst, const fs::path& src, Progress& pr, std::st
         }
         std::set<std::string> used;
         for (size_t i = 0; i < found.size(); i++) {
-            std::string n = i == main ? pack : pack + " - " + (found[i].name.empty() ? "Part" : found[i].name);
+            std::string n = i == main ? (edited.empty() ? pack : edited) : pack + " - " + (found[i].name.empty() ? "Part" : found[i].name);
             n = clean_name(n);
             for (int k = 2; used.count(n); k++) n = clean_name(pack + " - " + std::to_string(k));
             used.insert(n);
@@ -326,6 +377,11 @@ std::string run(const fs::path& inst, const fs::path& src, Progress& pr, std::st
         const fs::path dst = mods / fs::path(widen(m.name)), built = stage / "new" / fs::path(widen(m.name));
         const bool existed = fs::exists(dst, ec);
         const fs::path old = stage / ("old" + std::to_string(k++));
+        if (existed && !edited.empty()) {
+            merge_pack(built, dst, old, m.name);
+            text += (text.empty() ? "" : "; ") + std::string("Updated the team pack in ") + m.name;
+            continue;
+        }
         if (existed) {
             fs::rename(dst, old, ec);
             if (ec) throw std::runtime_error("cannot replace mods\\" + m.name + " (is a file in it open?)");
@@ -351,6 +407,63 @@ std::string run(const fs::path& inst, const fs::path& src, Progress& pr, std::st
 }
 
 }  // namespace
+
+std::string write_editor_pack(const std::wstring& install_dir, const std::string& mod)
+{
+    const fs::path inst = install_dir, js = inst / "tools" / "team_pack_editor_open.js";
+    if (FILE* u = _wfopen((inst / "tools" / "team_pack_editor_used.txt").c_str(), L"wb")) fclose(u);   // #427, see roster_patches_on
+    std::error_code ec;
+    if (mod.empty()) {
+        fs::remove(js, ec);
+        return "";
+    }
+    const fs::path root = inst / "mods" / fs::path(widen(mod));
+    auto files = [&](const fs::path& from, uint64_t* bytes) {
+        std::vector<fs::path> v;
+        std::error_code e;
+        for (auto it = fs::recursive_directory_iterator(from, e); it != fs::recursive_directory_iterator(); it.increment(e))
+            if (it->is_regular_file(e) && !junk(it->path())) { v.push_back(it->path()); *bytes += it->file_size(e); }
+        return v;
+    };
+    uint64_t bytes = 0;
+    std::vector<fs::path> list = files(root, &bytes);
+    const bool part = bytes > (48u << 20);
+    if (part) { bytes = 0; list = files(root / "USRDIR" / "teampacks", &bytes); }
+    if (list.empty()) return "there is no team pack in " + mod;
+    if (bytes > (256u << 20)) return "the team pack in " + mod + " is too big to open this way";
+    FILE* o = _wfopen(js.c_str(), L"wb");
+    if (!o) return "cannot write to the tools folder";
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    const uint64_t ms = ((((uint64_t)ft.dwHighDateTime << 32) | ft.dwLowDateTime) - 116444736000000000ull) / 10000;
+    fprintf(o, "window.NHL_OPEN={t:%llu,mod:\"%s\",part:%s,files:[\n", (unsigned long long)ms, mod.c_str(), part ? "true" : "false");
+    static const char k64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string err;
+    for (const fs::path& p : list) {
+        FILE* f = _wfopen(p.c_str(), L"rb");
+        if (!f) { err = "cannot read " + narrow(p.filename().wstring()) + " (is it open?)"; break; }
+        fprintf(o, "[\"%s\",\"", narrow(fs::relative(p, root, ec).generic_wstring()).c_str());
+        unsigned char b[3 * 4096];
+        char t[4 * 4096];
+        for (size_t n; (n = fread(b, 1, sizeof b, f)) > 0;) {
+            size_t w = 0;
+            for (size_t i = 0; i < n; i += 3) {
+                const unsigned v = b[i] << 16 | (i + 1 < n ? b[i + 1] << 8 : 0) | (i + 2 < n ? b[i + 2] : 0);
+                t[w++] = k64[v >> 18];
+                t[w++] = k64[v >> 12 & 63];
+                t[w++] = i + 1 < n ? k64[v >> 6 & 63] : '=';
+                t[w++] = i + 2 < n ? k64[v & 63] : '=';
+            }
+            fwrite(t, 1, w, o);
+        }
+        fclose(f);
+        fputs("\"],\n", o);
+    }
+    fputs("]};\n", o);
+    if (fclose(o) != 0 && err.empty()) err = "cannot write to the tools folder (is the disk full?)";
+    if (!err.empty()) fs::remove(js, ec);
+    return err;
+}
 
 std::string import_mod(const std::wstring& install_dir, const std::wstring& src, std::atomic<double>* frac,
                        const std::atomic<bool>* cancel, std::string* summary)

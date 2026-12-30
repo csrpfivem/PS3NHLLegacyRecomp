@@ -347,6 +347,7 @@ static void cellFsOpen(ppu_context* ctx)
  * no EDAT decryption needed. (A title supplying a still-encrypted NPD .sdat
  * would need the SDATA block cipher; not required here.) The license `arg`
  * (gpr[6]) and its size (gpr[7]) are ignored. */
+extern "C" char g_nhl_secure_path[1200];   /* edat.c #402 */
 static void cellFsSdataOpen(ppu_context* ctx)
 {
     char gpath[1024], hpath[1100];
@@ -416,6 +417,7 @@ static void cellFsSdataOpen(ppu_context* ctx)
     int fd = fd_alloc_file(f);
     if (fd < 0) { fclose(f); ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
     if (fd_ptr) vm_write32(fd_ptr, (uint32_t)fd);
+    if (strstr(gpath, "secure0.big") && !g_nhl_secure_path[0]) snprintf(g_nhl_secure_path, sizeof g_nhl_secure_path, "%s", hpath);   /* #402 */
     fprintf(stderr, "[fs] SdataOpen '%s' -> fd %d (magic %c%c%c%c)\n", gpath, fd,
             magic[0]?magic[0]:'?', magic[1]?magic[1]:'?', magic[2]?magic[2]:'?', magic[3]?magic[3]:'?');
     ctx->gpr[3] = CELL_OK;

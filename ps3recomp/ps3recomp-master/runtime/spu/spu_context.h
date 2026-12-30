@@ -572,6 +572,15 @@ static __attribute__((noinline, cold)) void spu_ls_read_probe(const spu_context*
  * code reads ctx->ls ONCE per function (`_ls`, spu_lifter.py) and uses SPU_LS_RD/SPU_LS_WR:
  * through ctx every LS store (a byte pointer that may alias ctx->ls) forced a reload of the LS
  * pointer before the next access. With the probes compiled in, the macros keep the ctx forms. */
+/* [NHL local patch #391] a literal register value (words in SPU order), and its run-time check */
+static inline u128 SPU_K(uint32_t a, uint32_t b, uint32_t c, uint32_t d) { u128 r; r._u32[0] = a; r._u32[1] = b; r._u32[2] = c; r._u32[3] = d; return r; }
+#define SPU_OPT_CHECK(ctx, r, pc, k) do { const u128 k_ = k; if (memcmp(&(ctx)->gpr[r], &k_, 16)) spu_opt_report(ctx, r, pc, &k_); } while (0)
+void spu_opt_report(const void* ctx, int r, uint32_t pc, const void* k);
+
+/* [NHL local patch #390] checker builds of tools/nhl_spu_opt.py --poison: a register write-back the pass
+ * removed leaves garbage instead, so a register that is still needed breaks the job. */
+#define SPU_OPT_POISON(ctx, r) ((ctx)->gpr[r]._u32[0] = 0xDEAD5EEDu, (ctx)->gpr[r]._u32[1] = 0x5EEDDEADu, \
+                                (ctx)->gpr[r]._u32[2] = 0xDEAD5EEDu, (ctx)->gpr[r]._u32[3] = 0x5EEDDEADu)
 #if defined(SPU_LS_FAST) && !SPU_LS_PROBES
 static inline u128 spu_ls_read128_at(const uint8_t* ls, uint32_t lsa)
 {
@@ -769,7 +778,11 @@ static inline u128 spu_make_preferred_u32(uint32_t val)
  * the new value. Plain reads of `count` elsewhere stay lock-free. */
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
-#define SPU_CH_LOCK(ch)   while (_InterlockedExchange(&(ch)->lock, 1)) _mm_pause()
+#define SPU_CH_LOCK(ch)   do { unsigned sn_ = 0; while (_InterlockedExchange(&(ch)->lock, 1)) { if (++sn_ < 100) _mm_pause(); else spu_ch_yield(); } } while (0)   /* #412, nhl_spin.h */
+#ifdef __cplusplus
+extern "C"
+#endif
+void spu_ch_yield(void);
 #define SPU_CH_UNLOCK(ch) _InterlockedExchange(&(ch)->lock, 0)
 #else
 #define SPU_CH_LOCK(ch)   while (__atomic_exchange_n(&(ch)->lock, 1, __ATOMIC_ACQUIRE)) {}

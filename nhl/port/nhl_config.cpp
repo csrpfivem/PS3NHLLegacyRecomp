@@ -166,7 +166,7 @@ void nhl_config_load(const char* config)
              * 60 with correct speed; matches keep their fixed 30 Hz tick. */
             else if (k == "hz60") set_default("RSX_VBLANK_HZ", e.val == "1" ? "119.88" : "59.94");
             else if (k == "frame_cap") frame_cap30 = e.val == "30";
-            else if (k == "edge_native") set_default("NHL_EDGE_NATIVE", e.val);     /* #293 */
+            else if (k == "edge_native") { }   /* #293 setting, always on since #404 ([env] NHL_EDGE_NATIVE = 0 = off) */
             else if (k == "no_crowd") set_default("NHL_NO_CROWD", e.val);           /* #295 */
             else if (k == "frame_skip") set_default("GCM_FLIP_ON_TICK", e.val);     /* #342: #340 tick-locked flips */
             else if (k == "frame_pacing") set_default("GCM_FLIP_LOCK", e.val);      /* #350: adaptive 30/20/15 lock (with frame_skip) */
@@ -177,6 +177,7 @@ void nhl_config_load(const char* config)
             else if (k == "team32") set_default("NHL_TEAM32", e.val);               /* #329 */
             else if (k == "team32_season") set_default("NHL_T32_SEASON", e.val);    /* #330 */
             else if (k == "stock_names") set_default("NHL_STOCK_NAMES", e.val);     /* #331 */
+            else if (k == "old_fights") set_default("NHL_OLD_FIGHTS", e.val);       /* #376 */
             else if (k == "more_leagues") set_default("NHL_MORE_LEAGUES", e.val);   /* #332 */
             else if (k == "league_names") set_default("NHL_LEAGUE_NAMES", e.val);   /* #332: "22=Name;23=Name" */
             else if (k == "more_teams") set_default("NHL_MORE_TEAMS", e.val);       /* #333 (a team pack turns it on too) */

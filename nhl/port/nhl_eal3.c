@@ -95,7 +95,7 @@ void nhl_eal3_stage(const void* regs, const uint8_t* ls, uint32_t code_base, uns
     if (stage == ES_GRAN) {
         int report = 0; long long n, d = -1;
         static clock_t s_last;
-        while (__atomic_exchange_n(&s_lock, 1, __ATOMIC_ACQUIRE)) _mm_pause();
+        { extern void spu_ch_yield(void); unsigned sn = 0; while (__atomic_exchange_n(&s_lock, 1, __ATOMIC_ACQUIRE)) if (++sn < 100) _mm_pause(); else spu_ch_yield(); }   /* #412: as nhl_spin_wait */
         n = s_gran++;
         if ((mode & 2) && s_dumped < DUMP_MAX && (n < DUMP_FIRST || n % DUMP_EVERY == 0)) d = s_dumped++;
         if ((mode & 1) && (n & 63) == 0) { const clock_t c = clock(); if (c - s_last >= 10 * CLOCKS_PER_SEC) { s_last = c; report = 1; } }

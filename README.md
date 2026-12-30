@@ -29,8 +29,8 @@ Join our discord! https://discord.gg/UU9bpt4Qmx
 ### Playing
 - **Full matches, menus, saves and rosters**, running natively on Windows 10/11 x64.
   Saves load on both PC and Steam Deck.
-- **Steam Deck support** (via Proton). On a Steam Deck OLED matches run at **full speed**
-  with the Low-end preset (v1.0.5, Skip repeated frames; about 88% without it).
+- **Steam Deck support** (via Proton). A full period at **60 fps** and
+  full game speed in our test (v1.1.0, 720p, low quality settings, no frame cap).
   Since v1.0.7 the game ships Microsoft's shader compiler (`nhl_d3dcompiler_47.dll`) and
   loads it itself, because Proton's own compiler cannot build some of the game's shaders
   (blue screen, issue #17).
@@ -67,8 +67,11 @@ Join our discord! https://discord.gg/UU9bpt4Qmx
   speakers, a new headset) moves the game's sound without a restart (contributed by tanji).
 
 ### Teams, leagues and rosters (launcher **GAME PATCH** page)
-- **More jersey slots**: rosters hold 1000 jerseys instead of 749. Normal rosters stay normal
+- **More jersey slots**: rosters hold 10,000 jerseys instead of 749. Normal rosters stay normal
   size (they still work on RPCS3 and a PS3).
+- **Two-Line Pass** rule: EA's hidden setting is back on the Rules page (off by default)
+- **Scorebug mods** can show shots and scorers and set their own hide area: [docs/SCOREBUG_MODS.md](docs/SCOREBUG_MODS.md)
+- **NHL 13 fights** (off by default, needs a file made from your own NHL 13): [docs/OLD_FIGHTS.md](docs/OLD_FIGHTS.md)
 - **32 teams**: Puck Peak's 32-team patch, built in. Seattle and Vegas play in Season and Be a
   GM, with the real NHL and AHL calendar of a season you choose (2021-22 to 2026-27). Your
   roster is converted as it loads.
@@ -77,6 +80,10 @@ Join our discord! https://discord.gg/UU9bpt4Qmx
 - **New leagues and teams for modders**: league ids 22-31 and team slots 252-510 are free.
   - A **team pack** mod adds a league and its teams from a text file, with its own players
     and logos.
+  - **Team Pack Editor**: a page that makes a pack without writing any files by hand
+    (`tools/team_pack_editor.html`, or *Make a team pack* in the launcher's MODS): teams,
+    colours, logos, arena, ice, schedule, playoffs, players with their ratings, faces and
+    gear. *Save pack* gives a `.zip` to drop on the launcher.
   - Pack leagues play in Play Now and in **Season**: generated schedule, conferences and
     divisions, standings with clinch letters, NHL-format playoffs.
   - Teams need no borrowed club: a team with only a colour gets plain uniforms, helmets,
@@ -103,15 +110,13 @@ Join our discord! https://discord.gg/UU9bpt4Qmx
 
 ### Performance options
 - **Presets**: *Default quality* and *Low-end PC* (30 fps cap, 720p, light settings).
-- **Fast player geometry**: a native replacement for the game's SPU "Edge" geometry jobs,
-  for 4-core and older CPUs (+14-18% in matches on the Deck).
+- **Shader preloading** (v1.1.0): the first start prepares the shaders a normal session needs
+  (about 15 s on a fast PC, 20 to 70 s on a Steam Deck), with a progress bar. The repository lists
+  fingerprints only; the shaders come from the player's own copy.
 - **Frame cap at 30** and **No crowd**, both for slow CPUs.
-- **Skip repeated frames** (v1.0.5, part of the Low-end preset): the GCM flip gate only opens
-  after the game's main loop has produced a new update, so a CPU that is slightly too slow no
-  longer spends its time redrawing the same state. On the Steam Deck this took matches from
-  ~89% to full speed with ~4x the new frames per second. No effect on fast PCs.
-  When the machine cannot hold the cap it locks to a steady lower rate (20, or 15)
-  instead of alternating between them, so motion stays even; it steps back up when there is room.
+- **Skip repeated frames**: draws only when the game's main loop has produced a new update. On very
+  slow PCs that can be a few pictures a second, so it is no longer part of the Low-end preset
+  (v1.1.0); try the 30 cap first.
 
 ### Game options
 - **Skip the intro**: goes straight to the main menu (from Puck Peak's RPCS3 patch). It is
@@ -135,6 +140,9 @@ Join our discord! https://discord.gg/UU9bpt4Qmx
 - **Direct3D 12 RSX renderer**: it translates the game's vertex/fragment programs to HLSL,
   emulates the RSX surfaces, and adds native-resolution rendering and MSAA.
 - **CPU performance work**:
+  - (v1.1.0) guest registers kept as C locals, crowd and player geometry in native code, cheaper
+    draw-call translation, inline vector code, optimised and paired SPU steps, and spin locks that
+    give their core away (matches crawled on 1-2 core machines before);
   - profile-guided optimisation (PGO; the profile ships in `nhl/pgo/`);
   - x86-64-v3/FMA code generation;
   - dead-flag elimination on the lifted PPU code;
@@ -176,7 +184,7 @@ ps3recomp/ps3recomp-master/   the ps3recomp toolkit (runtime, HLE libs, D3D12 RS
 nhl/port/                     the NHL project: CMake, boot/HLE glue, VP6 bridge, native Edge, SPU ISA pick
 nhl/port/handwritten/         hand-written files copied into the lifted code (ppu_recomp.h preamble, nhl_tid.h)
 nhl/launcher/                 NHLLauncher: installer, settings, mods, bug report (Dear ImGui + D3D11)
-nhl/pgo/release296.profdata   PGO profile used for release builds
+nhl/pgo/leg416.profdata       PGO profile used for release builds
 nhl/t32/                      Puck Peak's 32-team patch words (input of the 32-team lift) and the NHL / AHL
                               schedules built into the exe
 nhl/extras/                   an RPCS3 patch for rosters with more than 749 jerseys
@@ -203,7 +211,7 @@ The port was built step by step, and every finding, test run and fix was written
 | File | What it is |
 |---|---|
 | [docs/notes/NEXT_STEPS.md](docs/notes/NEXT_STEPS.md) | The working log: every investigation, test run and result, in order |
-| [docs/notes/LOCAL_PATCHES.md](docs/notes/LOCAL_PATCHES.md) | Every change made to ps3recomp and the lifted code, numbered (#1-#350), with the reason for each |
+| [docs/notes/LOCAL_PATCHES.md](docs/notes/LOCAL_PATCHES.md) | Every change made to ps3recomp and the lifted code, numbered (#1-#427), with the reason for each |
 | [docs/notes/FEASIBILITY.md](docs/notes/FEASIBILITY.md) | The first study of whether a static recomp of this game was possible |
 | [docs/notes/SPU_RECON.md](docs/notes/SPU_RECON.md) | How the game's SPU Job Manager, stage-0 loader and programs are laid out |
 | [docs/notes/RESOLUTION_SCALING_PLAN.md](docs/notes/RESOLUTION_SCALING_PLAN.md) | The design of native-resolution rendering |

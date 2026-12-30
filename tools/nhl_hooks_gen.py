@@ -26,12 +26,12 @@ WORK = os.path.normpath(os.path.join(HERE, '..'))
 sys.path.insert(0, HERE)
 import nhl_t32_extract as X   # noqa: E402
 
-TAGS = ('[NHL-332]', '[NHL-333]', '[NHL-334]', '[NHL-335]', '[#334]', '[NHL-338]', '[NHL-339]', '[NHL-372]')
+TAGS = ('[NHL-332]', '[NHL-333]', '[NHL-334]', '[NHL-335]', '[#334]', '[NHL-338]', '[NHL-339]', '[NHL-372]', '[NHL-375]', '[NHL-376]', '[NHL-401]')
 HEAD = re.compile(r'^void (func_[0-9A-F]{8})(_t32)?\(ppu_context\* ctx\) \{(\s+/\*.*\*/)?$')
 # [#338] A wrapped function: the working tree has the lifted body renamed to static func_X_game, after a
 # hand-written func_X (the wrapper) that calls it. The entry's 'wrap' holds the wrapper's lines.
 GAME = re.compile(r'^static void (func_[0-9A-F]{8})_game\(ppu_context\* ctx\) \{$')
-TID_NAMES = {'nhl_more_teams', 'nhl_tid_a', 'nhl_tid_8'}
+TID_NAMES = {'nhl_more_teams', 'nhl_tid_a', 'nhl_tid_8', 'nhl_tid_hi', 'nhl_tid_hi2'}
 OUT = os.path.join(HERE, 'nhl_hooks_data.py')
 
 

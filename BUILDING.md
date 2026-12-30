@@ -8,7 +8,7 @@ This repository has no game code in it. A build has three stages:
 
 Stage 1 needs nothing from the game to build. Stages 2 and 3 need your EBOOT.
 
-> **Status:** these steps were tested from a clean copy of this repository. Every hand
+> **Status:** (the steps up to v1.0.x; see "Extra steps since v1.1.0" below) these steps were tested from a clean copy of this repository. Every hand
 > change to lifted code is either:
 > - in the lifter templates (`ps3recomp/.../tools/ppu_lifter.py`, `spu_lifter.py`), or
 > - re-applied by a script (`tools/nhl_hooks.py`, `tools/nhl_ppu_flags.py`,
@@ -130,13 +130,34 @@ hooks) builds an exe that boots like the release one, and its code matches the r
 - the other 8 differ only by old diagnostic probes, which are switched off in the release tree
   and absent from a fresh lift, a trailing space, and one comment character.
 
+### Extra steps since v1.1.0 (speed)
+
+These run after the steps above, in this order. Each edits the lifted code in place, except the last,
+which writes `nhl/port/recompiled_opt` (the build uses it while the CMake option `NHL_PPU_OPT` is on).
+
+> **Not checked from a clean lift yet.** The release tree got these steps one at a time during
+> development, and some of the `nhl_e4xx.py` scripts also edit runtime files that are already changed
+> in this repository, so they may stop with "not found" there. If you only want a build that is known to
+> work from scratch, use the tag before v1.1.0.
+
+1. SPU: `nhl_spu_opt.py`, `nhl_spu_bss.py`, `nhl_spu_pair.py`, then `nhl_crowd_hooks.py <repo>`.
+2. PPU: `nhl_blend_guard.py`, `nhl_nocrowd_fix.py`, then the lifted-code parts of `nhl_e407.py`,
+   `nhl_e411.py` and `nhl_e413.py`.
+3. `nhl_ppu_vmx.py` (after everything that matches the lifter's own text), then `nhl_e415.py`.
+4. `nhl_ppu_opt.py`, always last. Run it again after any change to the lifted code, or the change is
+   not in the exe.
+
+What each does is in `docs/notes/LOCAL_PATCHES.md`, #390 to #416. `nhl_e409.py`, `nhl_e409b.py`,
+`nhl_e410.py`, `nhl_e412.py` and `nhl_e414.py` only edited files that are in this repository already;
+they are kept as a record.
+
 ## 3. Compile
 
 ```bat
 tools\devenv.cmd cmake -S nhl\port -B nhl\build -G Ninja ^
   -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl -DCMAKE_BUILD_TYPE=Release ^
   "-DPS3RECOMP_DIR=%CD%\ps3recomp\ps3recomp-master" ^
-  "-DNHL_PGO_USE=%CD%\nhl\pgo\release296.profdata"
+  "-DNHL_PGO_USE=%CD%\nhl\pgo\leg416.profdata"
 tools\devenv.cmd cmake --build nhl\build --target NHLLegacy
 ```
 

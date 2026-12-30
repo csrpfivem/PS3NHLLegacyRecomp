@@ -34,6 +34,7 @@ extern "C" {
 #if defined(_MSC_VER)
 #include <intrin.h>
 #include <windows.h>   /* SwitchToThread */
+#include "../nhl_spin.h"   /* #412 */
 static volatile long g_lockline = 0;
 /* Test-and-test-and-set: spin on a plain read (no cache-line ping-pong) with a
  * pause, and yield after a long wait. The bare exchange loop let GH3's four
@@ -74,8 +75,7 @@ void spu_lockline_lock(void)
         unsigned spins = 0;
         do {
             do {
-                _mm_pause();
-                if (++spins >= 4096) { spins = 0; SwitchToThread(); }
+                nhl_spin_wait(&spins);
             } while (g_lockline);
         } while (_InterlockedExchange(&g_lockline, 1));
         g_lockline_wait_tsc += (long long)(__rdtsc() - t0);   /* under the lock */
@@ -84,6 +84,7 @@ void spu_lockline_lock(void)
     g_lockline_acquires++;
     if (__builtin_expect(g_lock_hist > 0, 0)) lock_site_note(_ReturnAddress());
 }
+void spu_ch_yield(void) { if (!SwitchToThread()) Sleep(1); }   /* #412: SPU_CH_LOCK */
 void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
 #else
 #include <stdatomic.h>
@@ -140,19 +141,50 @@ unsigned long g_spu_lr_raise = 0;
  * under 1% found a holder: marks are sticky, so most marked lines are held by nobody (lock2:
  * 3.3M locked PPU stores/s, the lock word bouncing between cores). Clearing the marks froze a
  * match (play212), so they stay. Instead each context publishes the line of its last GETLLAR,
- * and a store (ppu_loader.cpp VM_WRITE_COH) may skip the lock when it can show nobody holds it:
+ * and a store (ppu_loader.cpp VM_WRITE_COH) may skip the lock when it can show nobody holds it.
  *
- *   store path:  s = seq; if odd -> lock path; store; fence; if seq != s or line held -> lock path
- *   GETLLAR:     publish line; fence; read the line          (spu_channels.c, under the lock)
- *   PUTLLC/UC:   seq++ (odd); compare + commit; seq++ (even)  (spu_channels.c, under the lock)
+ * [#403] The first version stored, then REDID the store under the lock when it found it had
+ * raced. That is not the same thing: "release a guest lock" done twice frees it again after an
+ * SPU has taken it. Now every store happens exactly once:
  *
- * The fences mean a store that lands after a GETLLAR's read sees the published line, and one
- * that lands inside a commit, which would be written straight back over, sees seq move. Both
- * take the old lock path, which redoes the store and notifies. A published line is never
- * cleared: stale entries only send a store down the lock path. NHL_COH_FAST / the place file. */
+ *   store path:  announce line in this thread's slot; fence;
+ *                if a commit is on this line, or it is held: withdraw, old lock path;
+ *                store; withdraw; fence; if the line is held now: lock, notify only
+ *   GETLLAR:     publish line; fence; read the line            (under the lock)
+ *   PUTLLC/UC:   name the line being committed; fence; wait for storers announced on it;
+ *                compare + commit; clear                       (under the lock)
+ *
+ * A store and a commit on one line therefore never overlap, and a store landing after a
+ * GETLLAR's read sees the published line and raises the lost reservation. A published line is
+ * never cleared: stale entries only send a store down the lock path. NHL_COH_FAST=0 = always
+ * lock. The storers' slots are packed: the committer reads one or two cache lines. */
 #define COH_SLOTS 32
-volatile int g_coh_fast;
-volatile long g_coh_commit_seq;
+#define COH_PPU_SLOTS 32                           /* ppu_loader.cpp has the same number */
+volatile int g_coh_fast = 1;
+volatile long g_coh_commit_line;                   /* line | 1 while a commit runs */
+#if defined(_MSC_VER)
+__declspec(align(64))
+#endif
+volatile long g_coh_ppu_line[COH_PPU_SLOTS];       /* line | 1 while that thread stores */
+volatile long g_coh_ppu_n;                         /* slots ever used */
+void spu_coh_commit_begin(uint32_t ea)
+{
+    const long want = (long)((ea & ~127u) | 1u);
+    _InterlockedExchange(&g_coh_commit_line, want);
+    const long n = g_coh_ppu_n;
+    for (long i = 0; i < n; i++) {
+        unsigned spins = 0;
+        while (g_coh_ppu_line[i] == want) {
+            nhl_spin_wait(&spins);
+        }
+    }
+    _ReadWriteBarrier();
+}
+void spu_coh_commit_end(void)
+{
+    _ReadWriteBarrier();
+    g_coh_commit_line = 0;
+}
 static volatile uint32_t s_resv_line[COH_SLOTS];   /* line | 1, 0 = free */
 static volatile int s_coh_nslots;
 static volatile int s_coh_no_slot;                 /* a holder without a slot: always lock */
@@ -189,6 +221,63 @@ void spu_coh_timeline(uint32_t* out, int slots)
                 }
             }
         }
+}
+
+/* [#403] NHL_FREEZE_MEM=<file>: every registered SPU context (registers, local store, resident
+ * code table) at a freeze, for tools that take the frozen job apart afterwards. */
+void spu_coh_dump(FILE* f)
+{
+    for (spu_coh_entry* e = s_coh_ctxs; e; e = e->next) {
+        const uint32_t h[8] = { 0x53505543u, (uint32_t)sizeof *e->ctx, (uint32_t)((const char*)e->ctx->ls - (const char*)e->ctx),
+                                e->ctx->spu_id, (uint32_t)e->ctx->pc, (uint32_t)e->ctx->image_id,
+                                (uint32_t)((const char*)e->ctx->gpr - (const char*)e->ctx),
+                                (uint32_t)((const char*)e->ctx->resident_code - (const char*)e->ctx) };
+        fwrite(h, 1, sizeof h, f);
+        fwrite(e->ctx, 1, sizeof *e->ctx, f);
+        if (h[2] >= h[1]) fwrite(e->ctx->ls, 1, SPU_LS_SIZE, f);   /* local store kept outside the struct */
+    }
+}
+
+/* [#405] NHL_JQ_TRACE=<lo>-<hi> (hex): every change to that guest range, in a ring written out with
+ * NHL_FREEZE_MEM. The ring stops at the first SPU `stop 0x3FFF` (an assert in EA's job manager), so
+ * the end of it is what led there. kind: 1 PUTLLC 2 PUTLLUC 3 PUT 4 locked store 5 lock-free store
+ * 6 store to an unmarked line 7 stwcx/stdcx. */
+typedef struct { uint64_t tsc, old_v, new_v; uint32_t ea, tid; uint32_t kind, len; } jq_ev;
+#define JQ_RING (1u << 20)
+volatile uint32_t g_jq_lo, g_jq_len;
+static jq_ev* s_jq; static volatile long s_jq_n;
+void jq_init(void)
+{
+    const char* e = getenv("NHL_JQ_TRACE"); if (!e) return;
+    char* d; const uint32_t lo = (uint32_t)strtoul(e, &d, 16); if (*d != '-') return;
+    s_jq = (jq_ev*)calloc(JQ_RING, sizeof(jq_ev)); if (!s_jq) return;
+    g_jq_lo = lo; g_jq_len = (uint32_t)strtoul(d + 1, 0, 16) - lo;
+    fprintf(stderr, "[JQ] recording %08X +%X\n", g_jq_lo, g_jq_len); fflush(stderr);
+}
+void jq_note(uint32_t kind, uint32_t ea, uint32_t len, uint64_t old_v, uint64_t new_v)
+{
+    if (!g_jq_len) return;
+    jq_ev* v = &s_jq[(uint32_t)_InterlockedExchangeAdd(&s_jq_n, 1) & (JQ_RING - 1)];
+    v->tsc = __rdtsc(); v->old_v = old_v; v->new_v = new_v; v->ea = ea; v->kind = kind; v->len = len;
+    v->tid = (uint32_t)GetCurrentThreadId();
+}
+void jq_line(uint32_t kind, uint32_t ea, const void* old_p, const void* new_p, uint32_t n)
+{
+    for (uint32_t i = 0; i + 8 <= n; i += 8) {
+        uint64_t a, b; memcpy(&a, (const char*)old_p + i, 8); memcpy(&b, (const char*)new_p + i, 8);
+        if (a != b && ea + i - g_jq_lo < g_jq_len) jq_note(kind, ea + i, 8, _byteswap_uint64(a), _byteswap_uint64(b));
+    }
+}
+void jq_stop(uint32_t pc)
+{
+    if (!g_jq_len) return;
+    g_jq_len = 0; fprintf(stderr, "[JQ] SPU assert, pc %05X: recording stopped\n", pc); fflush(stderr);
+}
+void jq_dump(FILE* f)
+{
+    if (!s_jq) return;
+    const uint32_t n = (uint32_t)s_jq_n; const uint32_t h[4] = { 0x4A515452u, n, JQ_RING, (uint32_t)sizeof(jq_ev) };
+    fwrite(h, 1, sizeof h, f); fwrite(s_jq, sizeof(jq_ev), JQ_RING, f);
 }
 
 int spu_coh_line_held(uint32_t addr)

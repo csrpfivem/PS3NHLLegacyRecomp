@@ -16,6 +16,7 @@
 #define SPU_DMA_H
 
 #include "spu_context.h"
+#include <emmintrin.h>
 #include "spu_coherency.h"
 #include <stdint.h>
 #include <string.h>
@@ -938,9 +939,33 @@ static inline int mfc_diag_any(void)
     return s;
 }
 
+/* [NHL local patch #389] memcpy for a transfer: nearly all are 4-256 bytes, where the CRT call costs more than the
+ * copy. 1/2/4/8 bytes stay one access, as memcpy of a constant size. */
+static inline void mfc_copy(uint8_t* d, const uint8_t* s, uint32_t n)
+{
+    if (n >= 16 && n <= 512) {   /* multiples of 16 (checked by the caller) */
+        uint32_t i = 0;
+        for (; i + 32 <= n; i += 32) {
+            const __m128i a = _mm_loadu_si128((const __m128i*)(s + i)), b = _mm_loadu_si128((const __m128i*)(s + i + 16));
+            _mm_storeu_si128((__m128i*)(d + i), a); _mm_storeu_si128((__m128i*)(d + i + 16), b);
+        }
+        if (i < n) _mm_storeu_si128((__m128i*)(d + i), _mm_loadu_si128((const __m128i*)(s + i)));
+        return;
+    }
+    switch (n) {
+    case 1: *d = *s; return;
+    case 2: { uint16_t v; memcpy(&v, s, 2); memcpy(d, &v, 2); return; }
+    case 4: { uint32_t v; memcpy(&v, s, 4); memcpy(d, &v, 4); return; }
+    case 8: { uint64_t v; memcpy(&v, s, 8); memcpy(d, &v, 8); return; }
+    default: memcpy(d, s, n);
+    }
+}
+
 static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
                                    uint32_t size, uint32_t cmd)
 {
+    { extern int g_nhl_jobrec; extern int nhl_jobrec_replay_dma(spu_context*, uint32_t, uint32_t, uint32_t, uint32_t);
+      if (__builtin_expect(g_nhl_jobrec == 3, 0)) return nhl_jobrec_replay_dma(spu, lsa, (uint32_t)ea, size, cmd); }   /* #388 */
     extern uint32_t g_barrier_sync_watch;   /* armed by the PPU barrier probe: full path logs */
     if (__builtin_expect(mfc_diag_any() | (g_barrier_sync_watch != 0), 0) ||
         (cmd & 0xFFFFu) == MFC_SDCRZ_CMD)
@@ -964,7 +989,11 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
     if (mfc_is_get(cmd)) {
         { extern int g_cri_video_dma;
           if (spu->image_id == 22 && size > 0x100) g_cri_video_dma = 1; }
-        memcpy(ls_ptr, ea_ptr, size);
+        { extern uint32_t g_spu_code_lo, g_spu_code_len; extern void spu_code_get(spu_context*, uint32_t, uint32_t, uint32_t, const uint8_t*);   /* #395 */
+          if ((uint32_t)ea - g_spu_code_lo < g_spu_code_len) spu_code_get(spu, lsa, (uint32_t)ea, size, ea_ptr);
+          else mfc_copy(ls_ptr, ea_ptr, size); }
+        { extern int g_nhl_jobrec; extern void nhl_jobrec_dma(spu_context*, uint32_t, uint32_t, uint32_t, uint32_t);
+          if (__builtin_expect(g_nhl_jobrec > 0, 0)) nhl_jobrec_dma(spu, lsa, (uint32_t)ea, size, cmd); }   /* #388 */
         { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
           spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
         { int _n; unsigned* _w = spu_ls_watch_list(&_n);
@@ -982,6 +1011,8 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
         return 0;
     }
     if (!mfc_is_put(cmd)) return 0;
+    { extern int g_nhl_jobrec; extern void nhl_jobrec_dma(spu_context*, uint32_t, uint32_t, uint32_t, uint32_t);
+          if (__builtin_expect(g_nhl_jobrec > 0, 0)) nhl_jobrec_dma(spu, lsa, (uint32_t)ea, size, cmd); }   /* #388 */
     {
         extern int  spu_coh_is_reserved(uint32_t);
         extern void spu_coh_notify_write_except(uint32_t, const void*);
@@ -989,17 +1020,19 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
         extern void spu_lockline_unlock(void);
         extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
         spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
+        { extern volatile uint32_t g_jq_lo, g_jq_len; extern void jq_line(uint32_t, uint32_t, const void*, const void*, uint32_t);   /* #405 */
+          if (__builtin_expect((uint32_t)ea + size - 1u - g_jq_lo < g_jq_len + size - 1u && g_jq_len, 0)) jq_line(3, (uint32_t)ea, ea_ptr, ls_ptr, size); }
         const uint32_t a0 = (uint32_t)ea & ~127u, a1 = ((uint32_t)ea + size - 1u) & ~127u;
         if (mfc_span_reserved(a0, a1)) {
             spu_lockline_lock();
-            memcpy(ea_ptr, ls_ptr, size);
+            mfc_copy(ea_ptr, ls_ptr, size);
             for (uint32_t a = a0; ; a += 128u) {
                 if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
                 if (a == a1) break;
             }
             spu_lockline_unlock();
         } else {
-            memcpy(ea_ptr, ls_ptr, size);
+            mfc_copy(ea_ptr, ls_ptr, size);
             if (mfc_span_reserved(a0, a1))
                 for (uint32_t a = a0; ; a += 128u) {
                     if (spu_coh_is_reserved(a)) {

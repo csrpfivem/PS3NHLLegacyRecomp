@@ -1428,6 +1428,7 @@ static void pad_shutdown_backend(void)
 /* #296: menu keys for the save list, which has no guest pad handle. Any port.
  * 1 up, 2 down, 4 confirm, 8 back. */
 static void pad_poll_backend(void);
+static unsigned long long pad_now_ms(void);
 u32 cellPad_menu_buttons(void)
 {
     pad_poll_backend();
@@ -1440,6 +1441,17 @@ u32 cellPad_menu_buttons(void)
         if (b & (CELL_PAD_CTRL_CROSS | CELL_PAD_CTRL_START)) out |= 4;
         if (b & CELL_PAD_CTRL_CIRCLE) out |= 8;
     }
+    /* [NHL-375] scripted tests reach the save list too: <PAD_FILE>.menu, one press = 100 ms */
+    { static int on = -1; static unsigned mask; static unsigned long long until;
+      static char e[520];
+      if (on < 0) { const char* p = getenv("PAD_FILE"); on = p && *p; if (on) snprintf(e, sizeof e, "%s.menu", p); }
+      if (on && pad_now_ms() >= until) {
+          char buf[64] = ""; FILE* f = fopen(e, "rb");
+          mask = 0;
+          if (f) { if (!fgets(buf, sizeof buf, f)) buf[0] = 0; fclose(f); }
+          if ((mask = (unsigned)strtoul(buf, 0, 0)) != 0) { until = pad_now_ms() + 100; f = fopen(e, "wb"); if (f) fclose(f); }
+      }
+      if (on) out |= ((mask & 0x10) ? 1u : 0) | ((mask & 0x40) ? 2u : 0) | ((mask & 0x4000) ? 4u : 0) | ((mask & 0x2000) ? 8u : 0); }
     return out;
 }
 

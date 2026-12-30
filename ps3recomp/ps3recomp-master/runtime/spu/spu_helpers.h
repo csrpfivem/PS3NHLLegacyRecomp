@@ -2432,4 +2432,15 @@ static inline u128 spu_fsmb(u128 a) { return spu_fsmb_ref(a); }
 #endif
 #endif
 
+/* [NHL local patch #396] program start-up: the stores a jump into the 16-stqd .bss loop runs before it reaches `end`
+ * (len = bytes of code skipped back from end, 4 per store). 0 = not that jump, take the branch. */
+static inline int nhl_bss_tail(spu_context* ctx, uint32_t len, uint32_t target, uint32_t end)
+{
+    static int on = -1;
+    if (__builtin_expect(on < 0, 0)) { const char* e = getenv("NHL_BSS_TAIL"); on = !(e && *e == '0'); }
+    if (!on || (len & 3u) || len - 4u > 60u || target != end - len) return 0;
+    const u128 v = ctx->gpr[2]; const uint32_t p = ctx->gpr[8]._u32[0];
+    for (uint32_t n = len >> 2; n-- > 0;) spu_ls_write128(ctx, p + n * 16u, v);
+    return 1;
+}
 #endif /* SPU_HELPERS_H */

@@ -858,16 +858,18 @@ void cellGcmTickVBlank(void)
              * safety hold (hold_ms) and the idle rule (loads: no lock) are unchanged. */
             extern volatile int g_fpace_live;
             static int lock_env = -1, lv0;   /* GCM_FLIP_LOCK_START=0..2: first level (test knob) */
-            if (lock_env < 0) { const char* e = getenv("GCM_FLIP_LOCK"); lock_env = e ? atoi(e) : 1;   /* default on (deck24real) */
+            if (lock_env < 0) { const char* e = getenv("GCM_FLIP_LOCK"); lock_env = e ? atoi(e) : 2;   /* #398: 30 -> 15 directly (deck397: 28.6 pictures/s, 90% at 30); 1 = with the 20 step */
                                 e = getenv("GCM_FLIP_LOCK_START"); lv0 = e ? atoi(e) : 0; if (lv0 < 0 || lv0 > 2) lv0 = 0;
                                 if (lock_env) fprintf(stderr, "[gcm] #350 adaptive frame-rate lock on\n"); }
             const int lock = (g_fpace_live >= 0 ? g_fpace_live : lock_env) && active;
             static int lv, have_ready; static u32 rel_vbl, ready_vbl;
             static long w_rel, w_late, w_fast, l_late, l_ihist[4], l_lv_dn, l_lv_up;
-            static unsigned long long w_t, fast_t, up_t, up_wait = 4000;
+            static unsigned long long w_t, fast_t, up_t, up_wait = 2000;   /* #399: was 4000 (deck397: 15 for 4 s after a match loaded, 30 was there) */
+            static u32 w_vbl; static long long w_tick;   /* #386: vblanks and updates at the window's start */
             const u32 lvd[3] = { (u32)every, (u32)(every + (every + 1) / 2),
                                  (u32)(2 * every > every + (every + 1) / 2 ? 2 * every : every + (every + 1) / 2 + 1) };
-            if (!lock) { lv = lv0; have_ready = 0; w_rel = w_late = w_fast = 0; w_t = now; fast_t = 0; }
+            if (!lock) { lv = lv0; have_ready = 0; w_rel = w_late = w_fast = 0; w_t = now; fast_t = 0;
+                         w_vbl = s_vblank_count; w_tick = t; }
             if (lock) {
                 const u32 since = s_vblank_count - rel_vbl;
                 const int upd = t - at_clear >= eff;
@@ -888,22 +890,34 @@ void cellGcmTickVBlank(void)
                     rel_vbl = s_vblank_count; have_ready = 0;
                 }
                 if (now - w_t >= 2000) {
+                    if (lv == 0 && up_t && now - up_t > 30000) up_wait = 2000;   /* #399: a step up that held: forget old failures */
+                    /* [NHL local patch #386] Lock 2 (1 = #350's rule). The main loop often still
+                     * updates once per fast slot (30/s, 2 steps each) while the lock sits at 15
+                     * (deck24real: 51 of 90 s of play). The middle level never fits such updates:
+                     * 3 vblanks against 2 = pictures of 2 and 4 steps, judder 10-14 ms, "late",
+                     * back to 15 -- and 30 was only ever tried from 20. So while the updates fit the
+                     * fast level the middle one is skipped both ways, and the fast level is left only
+                     * when more than half of its pictures are late (a 30/20 mix still shows more, and
+                     * no less evenly, than the middle level does). */
+                    const int v2 = lock > 0 && (g_fpace_live >= 0 ? g_fpace_live : lock_env) >= 2;
+                    const int fits = v2 && (t - w_tick) * every * 100 >= (long long)(s_vblank_count - w_vbl) * 87;
+                    const int dn = fits ? 2 - lv : 1, up = fits ? lv : 1;
                     if (w_rel >= 8) {
-                        if (lv < 2 && w_late * 100 > w_rel * 15) {
-                            if (up_t && now - up_t < 8000) up_wait = up_wait * 2 > 32000 ? 32000 : up_wait * 2;
+                        if (lv < 2 && w_late * 100 > w_rel * (v2 && lv == 0 ? 50 : 15)) {
+                            if (up_t && now - up_t < 8000) up_wait = up_wait * 2 > (v2 ? 16000 : 32000) ? (v2 ? 16000 : 32000) : up_wait * 2;
                             fprintf(stderr, "[flock] %u -> %u vblanks per picture (late %ld of %ld)\n",
-                                    lvd[lv], lvd[lv + 1], w_late, w_rel);
-                            lv++; l_lv_dn++; fast_t = 0;
+                                    lvd[lv], lvd[lv + dn], w_late, w_rel);
+                            lv += dn; l_lv_dn++; fast_t = 0;
                         } else if (lv > 0 && w_fast * 100 >= w_rel * 90) {
                             if (!fast_t) fast_t = w_t;
                             if (now - fast_t >= up_wait) {
                                 fprintf(stderr, "[flock] %u -> %u vblanks per picture (ready early %ld of %ld, waited %llu ms)\n",
-                                        lvd[lv], lvd[lv - 1], w_fast, w_rel, up_wait);
-                                lv--; l_lv_up++; up_t = now; fast_t = 0;
+                                        lvd[lv], lvd[lv - up], w_fast, w_rel, up_wait);
+                                lv -= up; l_lv_up++; up_t = now; fast_t = 0;
                             }
                         } else fast_t = 0;
                     }
-                    w_rel = w_late = w_fast = 0; w_t = now;
+                    w_rel = w_late = w_fast = 0; w_t = now; w_vbl = s_vblank_count; w_tick = t;
                 }
             } else if (allow && active && t - at_clear < eff) {
                 if (now - clear_t < hold_ms) { allow = 0; n_gated++; }
@@ -938,7 +952,7 @@ void cellGcmTickVBlank(void)
               if (now - log_t >= 10000 && log_t)
                   fprintf(stderr, "[fpace] 10s: lock %d at %u vblanks (down %ld up %ld, late %ld), intervals 2:%ld 3:%ld 4:%ld 5+:%ld, "
                                   "steps per picture 0:%ld 1:%ld 2:%ld 3:%ld 4+:%ld, judder %.1f ms avg (%ld)\n",
-                          lock, lvd[lv], l_lv_dn, l_lv_up, l_late, l_ihist[0], l_ihist[1], l_ihist[2], l_ihist[3],
+                          lock ? (g_fpace_live >= 0 ? g_fpace_live : lock_env) : 0, lvd[lv], l_lv_dn, l_lv_up, l_late, l_ihist[0], l_ihist[1], l_ihist[2], l_ihist[3],
                           p_hist[0], p_hist[1], p_hist[2], p_hist[3], p_hist[4],
                           p_err_n ? p_err_us / p_err_n / 1000.0 : 0.0, p_err_n);
               if (now - log_t >= 10000) { p_err_n = 0; p_err_us = 0; l_lv_dn = l_lv_up = l_late = 0;
@@ -1639,6 +1653,13 @@ void gcm_ftl(const char* what, u32 a, u32 b, u32 c)
             g_gcm_batch_draws_fn ? g_gcm_batch_draws_fn() : 0u, s_vblank_count);
 }
 
+/* [NHL local patch #387] geometry holes in the title's command rings: address -> bytes,
+ * noted by the lifted command builder (SPU) when it reserves one. */
+static volatile unsigned long long s_hole[1 << 16];
+void nhl_hole_note(u32 ea, u32 bytes)
+{ if (bytes >= 16 && bytes <= 4096 && !(bytes & 3)) s_hole[(ea >> 4) & 0xFFFF] = ((unsigned long long)ea << 32) | bytes; }
+static u32 nhl_hole_size(u32 ea)
+{ const unsigned long long h = s_hole[(ea >> 4) & 0xFFFF]; return ea && (u32)(h >> 32) == ea ? (u32)h : 0; }
 void gcm_note_label_write(u32 off, u32 val, u32 path)
 {
     if (cellGcm_tl_on()) cellGcm_tl("label", off, val, s_fifo_getoff, path);
@@ -1941,6 +1962,19 @@ void cellGcm_fifo_kick_wait(unsigned ms)
  * order). TryAcquire: a contended poll just reads the current ref. */
 static SRWLOCK s_ref_pub_lock = SRWLOCK_INIT;
 
+/* [#403] Would a walk of the FIFO get anywhere? Not with get == put, not while a flip waits for
+ * its vblank, and not while the word / label the last walk stopped at still reads the same. */
+static volatile u32 s_blk_kind, s_blk_ea, s_blk_val, s_blk_put;   /* 1 = parked on a word, 2 = waits for a label */
+static int gcm_kick_useful(void)
+{
+    if (s_vsync_hold) return 0;
+    const u32 put = vm_read32(GCM_CONTROL_GUEST_ADDR);
+    if (put == s_fifo_getoff) return 0;
+    const u32 k = s_blk_kind;
+    if (k == 1 && put == s_blk_put && vm_read32(s_blk_ea) == s_blk_val) return 0;
+    if (k == 2 && vm_read32(s_blk_ea) != s_blk_val && !s_gcm_sema_hit) return 0;
+    return 1;
+}
 void cellGcm_ref_on_poll(void)
 {
     /* Pace: leave each published value observable for >= ~200us of spins
@@ -1960,7 +1994,10 @@ void cellGcm_ref_on_poll(void)
         dry = (s_ref_qhead == s_ref_qtail);
     }
     ReleaseSRWLockExclusive(&s_ref_pub_lock);
-    if (dry && s_gcm_kick_ev)
+    /* [#403] ...if there is anything to walk: with get == put, or while a flip waits for its
+     * vblank, a wake-up walks nothing (the wake-ups were 1/6 of the drawing thread) */
+    static int s_kick_all = -1; if (s_kick_all < 0) s_kick_all = getenv("NHL_KICK_ALL") ? 1 : 0;
+    if (dry && s_gcm_kick_ev && (s_kick_all || gcm_kick_useful()))
         SetEvent(s_gcm_kick_ev);       /* dry: ask the present thread to walk */
 }
 
@@ -1968,6 +2005,7 @@ void cellGcm_ref_on_poll(void)
  * exactly this frame), 2 = held for the vsync rule (one flip per vblank, as for a marker),
  * 0 = nothing due here. A queued flip get has not reached after 250 ms (a resync jumped
  * past it) fires anyway, so the queue can never stall. */
+static int s_prev_nop = 0;   /* #230/#403: the last 3D register written was NO_OPERATION */
 static int gcm_posflip_at(u32 put)
 {
     if (s_pf_head == s_pf_tail) return 0;
@@ -2068,6 +2106,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
         }
     }
 
+    s_blk_kind = 0;   /* #403 */
     u32 start_off = s_fifo_getoff;
     const unsigned long long s_tl_t0 = cellGcm_tl_on() ? ps3_qpc_us() : 0;
     if (s_draindbg) {
@@ -2258,6 +2297,25 @@ static void gcm_rsx_process_fifo_unlocked(void)
                * CPU the guest needs. Stop this pass instead; the next one
                * re-reads the word, so a patched jump is still followed. */
               if (tgt == s_fifo_getoff) {
+                  /* [NHL local patch #387] An unfilled geometry hole. The command builder
+                   * leaves a hole (JUMP to itself + room for one draw) for every skinned
+                   * object and a geometry job fills it. After a long stall here (first-time
+                   * shader compiles) the jobs' output rings hold data of LATER objects, the
+                   * job that owns this hole waits for ring space, and that space is only
+                   * released by commands behind the hole: nothing ever moves again, and the
+                   * 10 s resync below drops the releases for good. Step over that one hole
+                   * (the object is missing for a frame) and carry on. */
+                  { static u32 h_off; static ULONGLONG h_since, h_last; static int h_n; static long h_ms = -1;
+                    const ULONGLONG h_now = GetTickCount64();
+                    if (h_ms < 0) { const char* e = getenv("GCM_HOLE_MS"); h_ms = e ? atol(e) : 1000; }
+                    if (h_off != s_fifo_getoff) { h_off = s_fifo_getoff; h_since = h_now; h_n = 0; }
+                    h_n++;
+                    const u32 h_sz = h_ms ? nhl_hole_size(gcm_io2ea(s_fifo_getoff)) : 0;
+                    if (h_sz && h_n > 8 && h_now - h_since >= (ULONGLONG)(h_last && h_now - h_last < 2000 ? 30 : h_ms)) {
+                        static long n; if (n++ < 40 || (n % 100) == 0)
+                            fprintf(stderr, "[HOLE] #387 no job filled the hole at 0x%08X (%u bytes) for %llu ms: skipped (%ld)\n",
+                                    s_fifo_getoff, h_sz, h_now - h_since, n);
+                        h_last = h_now; h_off = 0; s_fifo_getoff += h_sz; continue; } }
                   /* Parked. If the title has meanwhile moved `put` somewhere
                    * else, it has switched to its other segment and left this
                    * park standing -- it only patches a park when it reuses that
@@ -2288,7 +2346,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                           gcm_fifo_resync_why("jump-park", &s_fifo_getoff, put);
                       }
                   }
-                  why = "parked";
+                  why = "parked"; s_blk_ea = ea; s_blk_val = w; s_blk_put = put; s_blk_kind = 1;   /* #403 */
                   break;
               }
               gcm_ftl("jmp", s_fifo_getoff, tgt, put);   /* #167 */
@@ -2398,7 +2456,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
               if (tr && (la != last_la || v != last_v)) { last_la = la; last_v = v;
                   fprintf(stderr, "[SEMA-ACQ] io=0x%08X off=0x%X la=0x%08X want=0x%08X have=0x%08X\n",
                           s_fifo_getoff, s_sema_offset, la, v, vm_read32(la)); } }
-            if (blk) { sem_blocked = 1; break; }
+            if (blk) { sem_blocked = 1; s_blk_ea = la; s_blk_val = v; s_blk_kind = 2; break; }
         }
                 }
                 if (sem_blocked) { s_sema_parked_since = s_sema_parked_since ? s_sema_parked_since : GetTickCount64(); break; }
@@ -2486,6 +2544,43 @@ static void gcm_rsx_process_fifo_unlocked(void)
                 }
                 if (all39) { s_fifo_getoff += 4 + count * 4; continue; }
             }
+            /* [#403] The common case -- a block of 3D registers inside one mapped megabyte and
+             * no debug switch set -- without the per-word tests below. The registers handled
+             * after rsx_process_method there (0x50, 0x1A8, 0x1800) keep the long way. */
+            if (subch <= 1u && count) {
+                static int fw = -1;
+                if (fw < 0) {
+                    static const char* const g[] = { "NHL_FIFO_SLOW", "NHL_FIFOSTAT", "GCM_OBJDBG", "GCM_SUBCH_GATE",
+                        "GCM_VAL_WATCH", "RSX_LIVE_FEED_DBG", "NHL_VCTRACE", "GCM_SUBCH1_2D", "NHL_NOP_SKIP", "TCONST_FIFO" };
+                    fw = !rsx_live_draw_enabled() && !rsx_draw_engine_enabled();
+                    for (u32 k = 0; k < sizeof g / sizeof g[0]; k++) { const char* e = getenv(g[k]); if (e && !(k == 1 && *e != '2')) fw = 0; }
+                }
+                const u32 o0 = s_fifo_getoff + 4u, e0 = fw ? gcm_io2ea(o0) : 0;
+                const u32 mend = type == 0 ? method + (count - 1u) * 4u : method;
+                if (e0 && (o0 & 0xFFFFFu) + count * 4u <= 0x100000u &&
+                    !(method <= 0x50u && mend >= 0x50u) && !(method <= 0x1A8u && mend >= 0x1A8u) &&
+                    !(method <= 0x1800u && mend >= 0x1800u)) {
+                    extern u8* vm_base;
+                    extern void rsx_constants_block(rsx_state*, u32, const u8*, u32);
+                    const u8* dp = vm_base + e0;
+                    if (type == 0 && method >= 0x1F00u && mend < 0x1F80u) {
+                        s_prev_nop = 0;
+                        rsx_constants_block(&s_state, method, dp, count);
+                    } else if (method == 0x1818u) {   /* #404 */
+                        extern void rsx_inline_words(rsx_state*, const u8*, u32);
+                        s_prev_nop = 0;
+                        rsx_inline_words(&s_state, dp, count);
+                    } else for (u32 i = 0; i < count; i++) {
+                        const u32 m = type == 0 ? method + i * 4u : method;
+                        u32 v; memcpy(&v, dp + i * 4u, 4);
+                        if ((m & 0x1FFCu) == 0x100u) { if (s_prev_nop) continue; s_prev_nop = 1; }
+                        else s_prev_nop = 0;
+                        rsx_process_method(&s_state, m, __builtin_bswap32(v));
+                    }
+                    s_fifo_getoff += 4 + count * 4;
+                    continue;
+                }
+            }
             for (u32 i = 0; i < count; i++) {
                 u32 dea = gcm_io2ea(s_fifo_getoff + 4 + i * 4);
                 if (!dea) break;
@@ -2495,7 +2590,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * methods per draw -- what one draw costs in commands (crowd shots run at
                  * ~190k draws/s, ~50k draws per game frame). */
                 { static int fs = -1; static u32 fs_n[8 * 2048]; static u64 fs_words = 0, fs_draws = 0, fs_t0 = 0;
-                  if (fs < 0) fs = getenv("NHL_FIFOSTAT") ? 1 : 0;
+                  if (fs < 0) { const char* e = getenv("NHL_FIFOSTAT"); fs = e && *e == '2'; }   /* #404: 2 = on; old settings files still carry a 1 */
                   if (fs) {
                       fs_n[((subch & 7u) << 11) | ((m & 0x1FFCu) >> 2)]++; fs_words++;
                       if ((m & 0x1FFCu) == 0x1808u && subch <= 1u && vm_read32(dea)) fs_draws++;
@@ -2522,13 +2617,13 @@ static void gcm_rsx_process_fifo_unlocked(void)
                  * whole per-word path. The first NOP of a run still goes to rsx_process_method
                  * (any non-draw method flushes a pending index/array run there); the NOPs
                  * right after it cannot do anything and are skipped. NHL_NOP_SKIP=0 = off. */
-                { static int ns = -1, s1_3d = 1; static int prev_nop = 0;
+                { static int ns = -1, s1_3d = 1;
                   if (ns < 0) { const char* e = getenv("NHL_NOP_SKIP"); ns = (e && *e == '0') ? 0 : 1;
                                 e = getenv("GCM_SUBCH1_2D"); s1_3d = !(e && atoi(e)); }   /* same routing as below */
                   if (ns && (subch == 0 || (subch == 1 && s1_3d))) {
-                      if ((m & 0x1FFCu) == 0x100u) { if (prev_nop) continue; prev_nop = 1; }
-                      else prev_nop = 0;
-                  } else prev_nop = 0; }
+                      if ((m & 0x1FFCu) == 0x100u) { if (s_prev_nop) continue; s_prev_nop = 1; }
+                      else s_prev_nop = 0;
+                  } else s_prev_nop = 0; }
                 /* GCM_SET_USER_COMMAND is method 0xEB00, which this decode
                  * splits into subchannel 7 / method 0x0B00 -- so it was landing
                  * in the 2D engine path and being dropped as unrecognised. It

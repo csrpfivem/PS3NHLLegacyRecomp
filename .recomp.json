@@ -1,0 +1,44 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "NHL Legacy Edition",
+  "wikidata": "Q47204011",
+  "system": "PS3",
+  "type": "recomp",
+  "original": [
+    {
+      "region": "USA",
+      "revision": "1.01",
+      "serial": "BLUS31540"
+    },
+    {
+      "region": "Europe",
+      "revision": "1.01",
+      "serial": "BLES02153"
+    }
+  ],
+  "project": "NHL Legacy Native",
+  "status": "released",
+  "targets": [
+    "Windows",
+    "Steam Deck"
+  ],
+  "toolchain": "ps3recomp",
+  "approach": "Static recompilation of the PS3 PPU and SPU code to C++, with a Direct3D 12 renderer",
+  "maintainers": [
+    {
+      "name": "csrpfivem",
+      "link": "https://github.com/csrpfivem"
+    }
+  ],
+  "links": [
+    {
+      "label": "Discord",
+      "url": "https://discord.gg/UU9bpt4Qmx"
+    },
+    {
+      "label": "ps3recomp",
+      "url": "https://github.com/sp00nznet/ps3recomp"
+    }
+  ],
+  "notes": "Full matches, menus, saves and rosters work. Needs your own copy of the game and its official 1.01 update. Steam Deck runs the Windows build through Proton."
+}

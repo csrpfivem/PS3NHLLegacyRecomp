@@ -57,6 +57,18 @@ file(GLOB RECOMP_SOURCES CONFIGURE_DEPENDS
     "${RECOMP_DIR}/*.c"
     "${RECOMP_DIR}/*.cpp"
 )
+# [#414] tools/nhl_ppu_opt.py's copies: guest registers as C locals. Run it after every change to the lifted sources.
+option(NHL_PPU_OPT "Build recompiled_opt instead of recompiled" ON)
+set(NHL_T32_FUNCS nhl_t32_funcs.cpp)
+if(NHL_PPU_OPT)
+    list(LENGTH RECOMP_SOURCES _n_orig)
+    file(GLOB RECOMP_SOURCES CONFIGURE_DEPENDS "${RECOMP_DIR}_opt/ppu_recomp*.cpp")
+    list(LENGTH RECOMP_SOURCES _n_opt)
+    if(NOT _n_orig EQUAL _n_opt)
+        message(FATAL_ERROR "recompiled_opt has ${_n_opt} files, recompiled ${_n_orig}: run tools/nhl_ppu_opt.py")
+    endif()
+    set(NHL_T32_FUNCS "${RECOMP_DIR}_opt/nhl_t32_funcs.cpp")
+endif()
 if(NOT RECOMP_SOURCES)
     message(FATAL_ERROR
         "${RECOMP_DIR} has a ppu_recomp.h but no .c or .cpp beside it. The "
@@ -81,7 +93,9 @@ message(STATUS "Lifted sources:  ${RECOMP_SOURCE_COUNT} file(s)")
 option(NHL_PGO_GEN "Instrumented build for profile-guided optimisation" OFF)
 set(NHL_PGO_USE "" CACHE FILEPATH "Merged .profdata for a profile-guided build")
 if(NHL_PGO_GEN)
-    add_compile_options(-fprofile-instr-generate)
+    # [#406] IR-level counters (-fprofile-generate): fewer of them, and the use build inlines and lays
+    # out better than with the front-end kind. -fprofile-instr-use= reads both kinds.
+    add_compile_options(-fprofile-generate)
 elseif(NHL_PGO_USE)
     add_compile_options("-fprofile-instr-use=${NHL_PGO_USE}"
                         -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
@@ -193,16 +207,20 @@ add_executable(${PROJECT_NAME}
     nhl_config.cpp  # NHL: nhl_settings.ini + built-in run defaults (#221)
     nhl_vp6_bridge.cpp  # NHL: host-decode (ffmpeg) bridge for the VP6 movies
     nhl_roster.cpp  # NHL: more jersey slots, roster resize on load/save (#328)
+    nhl_pack_art.cpp   # NHL: team-pack art made from plain pictures (#375)
     ../launcher/third_party/miniz/miniz.c  # zlib for nhl_roster.cpp (#328)
     nhl_t32.cpp     # NHL: 32 teams (Puck Peak's patch): boot words + fitted league files (#329)
-    nhl_t32_funcs.cpp  # NHL: the 32-team copies of the functions it changes (generated, #329)
+    ${NHL_T32_FUNCS}  # NHL: the 32-team copies of the functions it changes (generated, #329)
     nhl_t32_roster.cpp # NHL: the season switch: rosters made 32-team for a season as they load (#330)
+    nhl_scorebug.cpp   # NHL: scorebug mods (USRDIR/scorebug.ini) (#376)
+    nhl_two_line.cpp   # NHL: Two-Line Pass in the Rules menus (#376)
+    nhl_oldfights.cpp  # NHL: NHL 13 style first-person fights ([game] old_fights) (#376)
     nhl_groups.cpp     # NHL: Season groups (conferences / divisions) for pack leagues (#335)
     nhl_edge.c      # NHL: Edge Geometry job recon (#268)
     nhl_edge_native.c  # NHL: native Edge decompress + skin + compress (#292)
     nhl_eal3.c      # NHL: EALayer3 decoder job recon + corpus capture (#304)
     nhl_eal3_native.c  # NHL: native EALayer3 IMDCT + synthesis (#305)
-    nhl_cmdscan.c   # NHL: native table scan in the eacgfx command dispatch job (#307)
+    nhl_cmdscan.c nhl_code_spans.c   # NHL: native table scan in the eacgfx command dispatch job (#307)
     stubs.cpp
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
@@ -300,7 +318,7 @@ else()
 endif()
 # #328: miniz for the roster resize, scoped to these two files (a target-wide include dir
 # would rebuild every lifted TU). No zlib-compatible names: they are macros.
-set_source_files_properties(nhl_roster.cpp ../launcher/third_party/miniz/miniz.c PROPERTIES
+set_source_files_properties(nhl_roster.cpp nhl_pack_art.cpp ../launcher/third_party/miniz/miniz.c PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/../launcher/third_party/miniz"
     COMPILE_DEFINITIONS "MINIZ_NO_ZLIB_COMPATIBLE_NAMES;MINIZ_NO_ARCHIVE_APIS;MINIZ_NO_TIME")
 
@@ -432,10 +450,10 @@ if(MSVC)
     if(NHL_PPU_V3)
         list(APPEND _recomp_opts "/clang:-march=x86-64-v3")
     endif()
-    set_source_files_properties(${RECOMP_SOURCES} nhl_t32_funcs.cpp PROPERTIES   # #329: lifted code too
+    set_source_files_properties(${RECOMP_SOURCES} ${NHL_T32_FUNCS} PROPERTIES   # #329: lifted code too
         COMPILE_OPTIONS "${_recomp_opts}")
 else()
-    set_source_files_properties(${RECOMP_SOURCES} nhl_t32_funcs.cpp PROPERTIES
+    set_source_files_properties(${RECOMP_SOURCES} ${NHL_T32_FUNCS} PROPERTIES
         COMPILE_OPTIONS "-w;-ffp-contract=off")
 endif()
 

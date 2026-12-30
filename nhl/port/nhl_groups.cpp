@@ -73,7 +73,7 @@ extern "C" void nhl_groups_boot(void)
 /* [NHL-335] Season sim-pick guard. Sim hang seen once (tmplay73/74, not since): func_001528EC (ppu_recomp_013) picks, per side (r19 0/1),
  * a candidate at obj+0x4634+side*0x18 (count obj+0x467C+side*4) whose +0x10 equals r3 (0 when
  * obj+0x475C+side*4 < 5, else func_0032E21C's random) -- and loops forever when none can match.
- * After 200000 misses: dump both sides once, then take the first candidate's value (1 = go on). */
+ * After 5000 misses: dump both sides once, then take the first candidate's value (1 = go on). */
 extern "C" int nhl_sim_pick_stuck(ppu_context* ctx)
 {
     static int dumped = 0;
@@ -96,7 +96,19 @@ extern "C" int nhl_sim_pick_stuck(ppu_context* ctx)
         fflush(stdout);
     }
     const int cnt = (int)rd32(o + 0x467C + side * 4);
-    if (cnt <= 0) return 0;
+    if (cnt <= 0) {   /* [#375] nobody on the ice: a line with holes (injuries, no reserves). Send one of the team's skaters, a centre if there is one */
+        const uint32_t base = (uint32_t)ctx->gpr[20] + 0x450u + side * 0x2228u;
+        uint32_t best = base;
+        for (int i = 17; i >= 0; i--) {   /* 392 bytes each: +0 id, +4 index, +0x10 position (0 centre, 5 goalie), +0x1C overall */
+            const uint32_t q = base + (uint32_t)i * 392;
+            if (rd32(q + 4) != (uint32_t)i || rd32(q + 0x10) > 4 || rd32(q + 0x18) == 0) continue;
+            if (rd32(q + 0x10) == 0 || rd32(best + 0x10) != 0 || best == base) best = q;
+        }
+        wr32(o + 0x4634 + side * 0x18, best);
+        wr32(o + 0x467C + side * 4, 1);
+        ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)rd32(best + 0x10);
+        return 1;
+    }
     const uint32_t p = rd32(o + 0x4634 + side * 0x18);
     if (!p || p >= 0xF0000000u) return 0;
     ctx->gpr[3] = (uint64_t)(int64_t)(int32_t)rd32(p + 0x10);
@@ -119,6 +131,7 @@ static void gcall(ppu_context* ctx, void (*f)(ppu_context*), uint64_t a3, uint64
  * season over = the final order (PTS, W). r1 = func_0037CFC4's frame, sp+0x70 its out buffer (+0x100 = 2). */
 static int g_tree_league = -1;   /* league of the last Season group-tree build (func_002310F8) */
 extern "C" int nhl_pack_team_games(int league, int local);
+extern "C" int nhl_pack_bracket(int league, int* type);   /* [#375] playoff teams + type (8 division, 1 conference, 3 league) */
 extern "C" uint64_t nhl_clinch_status(ppu_context* ctx, uint32_t view, int team, uint64_t v)
 {
     const int lg = g_tree_league;
@@ -158,16 +171,18 @@ extern "C" uint64_t nhl_clinch_status(ppu_context* ctx, uint32_t view, int team,
         if (nfound != t.n) { c_q = 0; return v; }   /* not this league's standings */
         c_q = q; c_ms = now;
         const bool divs = t.ndiv > 0;
+        int btype = 8;
+        const int bteams = nhl_pack_bracket(lg, &btype), blim = btype == 1 ? bteams / 2 : bteams;   /* 8 = top 3 a division + 2 wildcards a conference */
         auto same_conf = [&](int a, int b) { return t.nconf == 0 || t.team_conf[a] == t.team_conf[b]; };
         auto same_div = [&](int a, int b) { return divs && t.team_div[a] == t.team_div[b]; };
         auto ahead = [&](int a, int b) { return pts[a] != pts[b] ? pts[a] > pts[b] : w[a] != w[b] ? w[a] > w[b] : a < b; };
         for (int i = 0; i < t.n; i++) {
             int st = 2;
             if (over) {
-                int conf_rank = 0, div_rank = 0;
-                for (int j = 0; j < t.n; j++) if (j != i && ahead(j, i)) { if (same_conf(i, j)) conf_rank++; if (same_div(i, j)) div_rank++; }
+                int conf_rank = 0, div_rank = 0, all_rank = 0;
+                for (int j = 0; j < t.n; j++) if (j != i && ahead(j, i)) { all_rank++; if (same_conf(i, j)) conf_rank++; if (same_div(i, j)) div_rank++; }
                 bool in = false;
-                if (divs) {
+                if (btype == 8 && divs) {
                     if (div_rank < 3) in = true;
                     else {   /* wildcard: rank among the conference's non top-3 teams */
                         int wc = 0;
@@ -179,12 +194,12 @@ extern "C" uint64_t nhl_clinch_status(ppu_context* ctx, uint32_t view, int team,
                         }
                         in = wc < 2;
                     }
-                } else in = conf_rank < (t.nconf ? 8 : 16);
+                } else in = (btype == 1 ? conf_rank : all_rank) < blim;
                 st = conf_rank == 0 ? 5 : (divs && div_rank == 0) ? 4 : in ? 3 : 2;
             } else {
-                int conf_pass = 0, div_pass = 0;
-                for (int j = 0; j < t.n; j++) if (j != i && maxp[j] >= pts[i]) { if (same_conf(i, j)) conf_pass++; if (same_div(i, j)) div_pass++; }
-                const bool in = divs ? (div_pass <= 2 || conf_pass <= 4) : conf_pass < (t.nconf ? 8 : 16);
+                int conf_pass = 0, div_pass = 0, all_pass = 0;
+                for (int j = 0; j < t.n; j++) if (j != i && maxp[j] >= pts[i]) { all_pass++; if (same_conf(i, j)) conf_pass++; if (same_div(i, j)) div_pass++; }
+                const bool in = btype == 8 && divs ? (div_pass <= 2 || conf_pass <= 4) : (btype == 1 ? conf_pass : all_pass) < blim;
                 st = conf_pass == 0 ? 5 : (divs && div_pass == 0) ? 4 : in ? 3 : 2;
             }
             c_stat[i] = st;

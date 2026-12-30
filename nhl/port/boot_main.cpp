@@ -519,6 +519,51 @@ static DWORD WINAPI guest_prof_thread(LPVOID)
 
 extern "C" const char* cellGame_get_title(void);   /* PARAM.SFO TITLE, for the caption */
 
+/* [NHL local patch #425] "60 fps menus and cutscenes" runs the vblank clock at 119.88 Hz. In live
+ * play the game then also draws up to 120 pictures a second: smoother on a fast PC, but a slow one
+ * loses its headroom to them (Steam Deck: 30 -> 20 updates a second, some seconds under full speed).
+ * So when live play cannot hold its updates for 3 seconds, live play (match state 4, clock running) gets the
+ * 59.94 Hz clock for the rest of the run; menus, intros, cutscenes and faceoffs keep the fast one.
+ * Not with a frame cap (GCM_FLIP_EVERY counts vblanks). NHL_HZ60_PLAY=1 never drops, 0 drops at once. */
+extern "C" volatile long long g_game_ticks;
+extern "C" uint8_t* vm_base;
+static unsigned nhl_vblank_div(unsigned long long period_us, unsigned long long now)
+{
+    static int on = -1, slow = 0, below = 0, last = 1;
+    static unsigned long long t0 = 0;
+    static long long g0 = 0;
+    if (on < 0) {
+        const char *e = getenv("NHL_HZ60_PLAY"), *cap = getenv("GCM_FLIP_EVERY");
+        on = period_us < 11000 && !(cap && atoi(cap) > 1) && !(e && atoi(e) == 1);
+        slow = e && atoi(e) == 0;
+    }
+    if (!on || !vm_base) return 1;
+    const uint8_t* q = vm_base + 0x024D9190u;   /* #420: the match state, 4 = live play */
+    /* the state stays 4 in the pause menu and after quitting a match, so the game clock (seconds,
+     * 0x024D21D0) must also have moved in the last 2.5 s */
+    static uint32_t clk = 0;
+    static unsigned long long clk_t = 0;
+    uint32_t c;
+    memcpy(&c, vm_base + 0x024D21D0u, 4);
+    if (c != clk) { clk = c; clk_t = now; }
+    if ((q[0] | q[1] | q[2]) != 0 || q[3] != 4 || now - clk_t > 2500000) { t0 = 0; below = 0; last = 1; return 1; }
+    if (!slow) {
+        if (!t0) { t0 = now; g0 = g_game_ticks; }
+        else if (now - t0 >= 1000000) {
+            const double ups = (double)(g_game_ticks - g0) * 1e6 / (double)(now - t0);
+            below = ups < 50.0 ? below + 1 : 0;
+            t0 = now; g0 = g_game_ticks;
+            if (below >= 3) {
+                slow = 1;
+                fprintf(stderr, "[hz60] live play holds %.0f updates/s: 60 Hz clock in live play from now on\n", ups);
+            }
+        }
+    }
+    const int d = slow ? 2 : 1;
+    if (d != last) { last = d; static int n = 0; if (n++ < 40) fprintf(stderr, "[hz60] live play: 60 Hz clock\n"); }
+    return (unsigned)d;
+}
+
 static DWORD WINAPI vblank_ticker(LPVOID)
 {
     s_hz_rsx_tid = GetCurrentThreadId();   /* #122 */
@@ -605,7 +650,7 @@ static DWORD WINAPI vblank_ticker(LPVOID)
              * Doing it here (not after present) keeps those fences advancing at 60Hz
              * even when present() throttles on a hidden/occluded window. */
             if (rsx_ok) hz_process_fifo();
-            next_tick += s_vbl_us;           /* display rate */
+            next_tick += s_vbl_us * nhl_vblank_div(s_vbl_us, now);   /* display rate; #425 */
             fired++;
         }
         if (fired >= 240) next_tick = now;   /* fell too far behind -> resync */
@@ -631,7 +676,10 @@ static DWORD WINAPI vblank_ticker(LPVOID)
             if(++s_q3 % 8 == 0){ int r=sys_event_queue_inject(qid, 0x1234, 0, 0, 0);
               static int _n=0; if(_n++<12) fprintf(stderr,"[INJQ3] injected q%u event rc=%d\n",qid,r); } }
         if (rsx_ok) {
-            if (rsx_pump_messages() != 0) { rsx_ok = 0; nhl_window_closed(); }
+            /* [#403] every 4 ms, not on every wake-up of this thread (thousands per second) */
+            { static unsigned long long s_pump_t = 0;
+              if (fired || now - s_pump_t >= 4000) { s_pump_t = now;
+                  if (rsx_pump_messages() != 0) { rsx_ok = 0; nhl_window_closed(); } } }
             if (s_pacetrace) {
                 static ULONGLONG s_win=0; static int s_pf=0, s_pres=0; static ULONGLONG s_presms=0;
                 s_pf += fired; s_pres++;
@@ -1122,6 +1170,8 @@ static void hz_on_present(void)   /* ticker thread, after each guest-frame prese
 /* sample ring: leaf + first 7 distinct exe-module frames */
 struct HzSample { unsigned long long t; uint32_t slot; uint64_t key[12]; };
 enum { HZ_RING = 65536, HZ_SLOTS = 16 };
+extern "C" int g_spu_fastrt, g_nhl_native;
+extern "C" void nhl_jobrec_replay(void);   /* nhl_jobrec.inc */
 extern "C" volatile long g_spu_host_n;           /* lv2_register.c, SPU spawn order */
 extern "C" unsigned long g_spu_host_tid[16];
 static HzSample* s_hz_ring = NULL;
@@ -1272,12 +1322,16 @@ extern "C" int g_lock_hist;
 extern "C" int g_dma_stat;
 extern "C" long long g_chan_n[5], g_chan_tsc[5], g_chan_bytes[5];
 extern "C" volatile int g_coh_fast;
+extern "C" volatile int g_loadskip_live;   /* #395 */
+extern "C" volatile int g_cmdwait_us, g_cmdwait_n;   /* nhl_cmdscan.c, #403 */
 extern "C" volatile int g_cmdscan_live, g_dma_live;
 extern "C" volatile int g_ftick_live;   /* cellGcmSys.c, #340 */
 extern "C" volatile int g_fpace_live;   /* cellGcmSys.c, #350 lock */
 extern "C" void spu_lock_sites_report(uintptr_t exe_base, int secs);
 extern "C" void spu_atom_report(int secs);
 extern "C" void spu_coh_lines_report(int secs);
+extern "C" void spu_coh_dump(FILE* f);
+extern "C" void jq_dump(FILE* f), jq_init(void);   /* #405 */
 static DWORD WINAPI place_thread(LPVOID)
 {
     enum { ROLES = 11 };
@@ -1307,9 +1361,14 @@ static DWORD WINAPI place_thread(LPVOID)
                 if (h[r] && p) SetThreadAffinityMask(h[r], (DWORD_PTR)strtoull(p + strlen(key), NULL, 16));
             }
             if (strstr(line, "usleep=")) g_usleep_block = strstr(line, "usleep=1") != NULL;   /* sys_timer.c */
-            g_coh_fast = strstr(line, "cohfast=1") != NULL;   /* spu_coherency.c, #274 */
+            if (const char* cf = strstr(line, "cohfast=")) g_coh_fast = cf[8] != '0';   /* spu_coherency.c, #274 */
             { const char* p = strstr(line, "cmdscan="); g_cmdscan_live = p ? atoi(p + 8) : -1;     /* nhl_cmdscan.c, #307 */
-              p = strstr(line, "dmaloop="); g_dma_live = p ? atoi(p + 8) : -1;                     /* nhl_cmdscan.c, #309 */
+              p = strstr(line, "loadskip="); g_loadskip_live = p ? atoi(p + 9) : -1;   /* #395 */
+        p = strstr(line, "dmaloop="); g_dma_live = p ? atoi(p + 8) : -1;                     /* nhl_cmdscan.c, #309 */
+              p = strstr(line, "cmdwait="); if (p) g_cmdwait_us = atoi(p + 8);                     /* nhl_cmdscan.c, #403 */
+              p = strstr(line, "cmdwn=");   if (p) g_cmdwait_n = atoi(p + 6);
+              p = strstr(line, "fastrt="); if (p) g_spu_fastrt = atoi(p + 7);                      /* spu_channels.c, #389 */
+              p = strstr(line, "native="); if (p) g_nhl_native = atoi(p + 7);                      /* native SPU code, #390 */
               p = strstr(line, "ftick=");   g_ftick_live = p ? atoi(p + 6) : -1;                   /* cellGcmSys.c, #340 */
               p = strstr(line, "fpace=");   g_fpace_live = p ? atoi(p + 6) : -1; }                 /* cellGcmSys.c, #350 lock */
             { const char* p = strstr(line, "polln=");  g_spu_poll_n  = p ? (unsigned)atoi(p + 6) : 64;      /* spu_channels.c */
@@ -1455,7 +1514,23 @@ static DWORD WINAPI hitch_monitor(LPVOID)
               if (pres != pres_prev || pres == 0) { fz_secs = 0; fz_done = 0; }
               else if (fz_after > 0 && fz_done < 2 && ++fz_secs >= fz_after + 3 * fz_done) {
                   char lbl[64]; snprintf(lbl, sizeof lbl, "#241 freeze: no present for %ds", fz_secs);
-                  dump_threads(lbl, (HMODULE)exe); fz_done++; } }
+                  dump_threads(lbl, (HMODULE)exe); fz_done++;
+                  static int mem = 0; const char* mf = getenv("NHL_FREEZE_MEM");   /* #403 */
+                  if (mf && *mf && !mem) { mem = 1;
+                      if (FILE* f = fopen(mf, "wb")) {
+                          spu_coh_dump(f); jq_dump(f);
+                          for (uint8_t* p = vm_base; p < vm_base + 0x100000000ull; ) {
+                              MEMORY_BASIC_INFORMATION mi;
+                              if (!VirtualQuery(p, &mi, sizeof mi)) break;
+                              uint8_t* end = (uint8_t*)mi.BaseAddress + mi.RegionSize;
+                              if (mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) {
+                                  const uint32_t h[4] = { 0x4D454D52u, (uint32_t)(p - vm_base), (uint32_t)(end - p), 0 };
+                                  fwrite(h, 1, sizeof h, f); fwrite(p, 1, (size_t)(end - p), f);
+                              }
+                              p = end;
+                          }
+                          fclose(f); fprintf(stderr, "[FREEZE] memory written to %s\n", mf);
+                      } } } }
             pres_prev = pres;
             /* #281 NHL_FSCAN=<sec>: at that second (and 10 s later) list guest words holding the
              * timestep 1/60 (f32 3C888889 +-1 ulp, f64 3F91111111111111) -- half-rate sim RE. */
@@ -1549,6 +1624,12 @@ static DWORD WINAPI hitch_monitor(LPVOID)
               sk = InterlockedExchange(&s_pace_skip, 0);
               fprintf(stderr, "[PACE] t=%.0fs gaps <20ms %ld, 20-40 %ld, 40-60 %ld, 60+ %ld | update shown x1 %ld, x2 %ld, x3 %ld, x4 %ld, x5+ %ld | never shown %ld%c",
                       (now - s_hz_t0) / 1e6, g[0], g[1], g[2], g[3], r[0], r[1], r[2], r[3], r[4], sk, 10);
+              { /* #420: what the match is doing this second. 0x024D9190 = the match state machine
+                 * (func_013DF348 family); 0x024D21C0.. = the clock block func_0139EACC reads. */
+                char o[200]; int p = 0;
+                auto w = [](uint32_t a) { const uint8_t* q = vm_base + a; return (uint32_t)q[0] << 24 | q[1] << 16 | q[2] << 8 | q[3]; };
+                for (uint32_t a = 0x024D21C0u; a < 0x024D21F0u; a += 4) p += snprintf(o + p, sizeof o - p, " %08X", w(a));
+                fprintf(stderr, "[PLAY] t=%.0fs state %d |%s%c", (now - s_hz_t0) / 1e6, (int)w(0x024D9190u), o, 10); }
               static unsigned sec_n = 0;
               if ((++sec_n % 10) == 0) {   /* every 10 s: the last 32 present gaps in ms */
                   char o[400]; int p = 0; const long n0 = s_pace_raw_n;
@@ -1884,6 +1965,8 @@ extern "C" void nhl_stock_names_boot(void); /* nhl_t32.cpp, #331 */
 extern "C" void nhl_more_leagues_boot(void); /* nhl_t32.cpp, #332 */
 extern "C" void nhl_more_teams_boot(void);   /* nhl_t32.cpp, #333 */
 extern "C" void nhl_teampacks_boot(void);    /* nhl_roster.cpp, #333 team packs */
+extern "C" void nhl_scorebug_boot(void);     /* nhl_scorebug.cpp, #376 */
+extern "C" void nhl_oldfights_boot(void);    /* nhl_oldfights.cpp, #376 */
 extern "C" int32_t cellSaveData_set_scratch_region(uint32_t base, uint32_t size);   /* cellSaveData.c */
 extern "C" int32_t cellGame_set_scratch_region(uint32_t base, uint32_t size);       /* cellGame.c */
 
@@ -1930,6 +2013,7 @@ int main(int argc, char** argv)
     { ULONG g=256*1024; SetThreadStackGuarantee(&g); }  /* reserve stack so the SO handler can run */
     signal(SIGABRT, ydkj_abort_handler);
     setvbuf(stdout, NULL, _IONBF, 0);   /* unbuffered: don't lose prints on kill */
+    nhl_jobrec_replay();   /* #388 NHL_JOBREPLAY=<dir>: check native SPU code against recorded jobs, then exit */
     /* [NHL #259] NHL_CPU_AFFINITY=<hex mask>: run on those logical CPUs only, before any
      * thread starts (FF on an SMT 2k/2k+1 layout = 4 cores / 8 threads, a Steam Deck stand-in).
      * #258's SPU 'auto' reads the same mask, so it picks what that CPU would get. */
@@ -1979,7 +2063,7 @@ int main(int argc, char** argv)
 #ifdef _WIN32
     printf("[boot] ANSI code page %u%s\n", GetACP(), GetACP() == 65001 ? " (UTF-8, #317)" : "");
 #endif
-    vm_gate_init();   /* #271 */
+    vm_gate_init();   /* #271 */ jq_init();   /* #405 */
     /* The save-data and game-data HLEs marshal their callback structs through
      * fixed guest scratch windows, and the SDK defaults (0x024E0000 / 0x02520000)
      * are inside NHL's own BSS (0x020E0000..0x0252DE00). cellSaveDataListAutoLoad
@@ -2008,6 +2092,8 @@ int main(int argc, char** argv)
     nhl_more_leagues_boot();  /* [NHL local patch #332] 5-bit league ids (off unless [game] more_leagues) */
     nhl_more_teams_boot();    /* [NHL local patch #333] more teams (off unless [game] more_teams or a team pack) */
     nhl_roster_boot();   /* [NHL local patch #328] more jersey slots + roster resize */
+    nhl_scorebug_boot();   /* [NHL local patch #376] scorebug mods (off unless a mod has USRDIR/scorebug.ini) */
+    nhl_oldfights_boot();  /* [NHL local patch #376] NHL 13 style fights (off unless [game] old_fights) */
 
     derive_vfs_root(elf);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
